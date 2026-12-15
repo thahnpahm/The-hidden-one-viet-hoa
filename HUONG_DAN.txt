@@ -11,28 +11,29 @@ CHUẨN BỊ 1 LẦN (nếu thư mục chưa có models\ và onnxruntime.dll)
 
 DÙNG
   1. Game để chế độ Windowed / Borderless (Fullscreen thật sẽ che bản dịch).
-  2. Chạy DichGame.exe (biểu tượng chữ V sẽ hiện ở khay hệ thống góc dưới phải).
-  3. F8 -> kéo chuột quanh vùng có chữ cần dịch (Esc hoặc chuột phải để hủy).
-  4. Bản dịch hiện đè lên đúng chỗ từng cụm chữ gốc, tự đổi khi chữ đổi.
-     Khung dịch không chặn chuột: vẫn bấm vào game bình thường.
-  5. Vùng chọn và giao diện tự động lưu vào cau_hinh.ini để lần sau mở lại dùng ngay.
+  2. Chạy DichGame.exe: mặc định TỰ ĐỘNG DỊCH TOÀN MÀN HÌNH ngay lập tức, không cần kéo chuột.
+  3. Khi vào combat muốn nhẹ máy tối đa:
+     - Nhấn F7 để tắt nhanh chế độ toàn màn hình (chuyển sang vùng chọn F8 nếu đã chọn, hoặc tạm nghỉ).
+     - Hoặc nhấn F8 kéo riêng khung phụ đề dưới màn hình cho nhẹ CPU nhất.
+  4. Bản dịch hiện đè lên đúng chỗ từng cụm chữ gốc, không chặn chuột khi bấm vào game.
 
 PHÍM TẮT
-  F8   Chọn lại vùng dịch
+  F7   Bật / tắt nhanh dịch toàn màn hình (chống lag khi vào combat)
+  F8   Chọn vùng chữ nhỏ (vd chỉ khung phụ đề)
   F9   Tạm dừng / tiếp tục (tạm dừng thì thấy lại chữ gốc)
   F10  Thoát
 
-KHAY HỆ THỐNG (chuột phải biểu tượng gần đồng hồ Windows)
-  - Đổi giao diện: Thủy mặc Kim (mặc định) / Tối tối giản / Đen đặc
-  - Đổi độ mờ nền: 72% / 88% / 97%
-  - Đổi phông chữ (nhúng sẵn Be Vietnam Pro, hoặc đặt font.ttf cạnh DichGame.exe) & cỡ chữ
-  - Đổi nguồn dịch: Tự động (Google gtx -> Google clients5 -> MyMemory) / Chỉ Google / Chỉ MyMemory
+KHAY HỆ THỐNG (chuột phải biểu tượng chữ V gần đồng hồ Windows)
+  - Chế độ quét: Toàn màn hình (Mặc định) / Theo cửa sổ game đang mở / Vùng tự chọn (F8)
+  - Giao diện: Thủy mặc Kim (mặc định) / Tối tối giản / Đen đặc
+  - Độ mờ nền: 72% / 88% / 97%
+  - Phông chữ (nhúng sẵn Be Vietnam Pro, hoặc đặt font.ttf cạnh DichGame.exe) & cỡ chữ
+  - Nguồn dịch: Tự động (Google gtx -> Google clients5 -> MyMemory) / Chỉ Google / Chỉ MyMemory
   - Mở nhanh thuat_ngu.txt hoặc xóa cache.tsv
 
 THUẬT NGỮ: thuat_ngu.txt (sửa khi đang chơi là có hiệu lực ngay)
   - Khớp nguyên cụm UI (0ms, không gọi mạng):  中文==Tiếng Việt
   - Tên riêng / chiêu thức trong câu:           中文=Tiếng Việt
-  - Không thêm từ thường vào tầng `=` để bộ dịch giữ nguyên ngữ cảnh.
 
 CACHE: cache.tsv
   Câu đã dịch được lưu lại, lần sau hiện tức thì, không cần mạng.

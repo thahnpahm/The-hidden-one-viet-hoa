@@ -9,8 +9,9 @@ và vẫn chạy được sau mỗi lần game cập nhật.
 
 ## Tính năng
 
+- **Tự động dịch toàn màn hình ngay khi mở app + phím `F7` chống lag combat**: mặc định quét toàn bộ màn hình chứa game mà không cần kéo chuột chọn vùng. Khi vào đánh boss/PvP, nhấn **`F7`** để tắt nhanh chế độ toàn màn hình (chuyển về vùng phụ đề đã chọn hoặc tạm nghỉ cho nhẹ máy), nhấn lại **`F7`** để bật toàn màn hình xem menu/chiêu thức. Hỗ trợ thêm chế độ **Theo cửa sổ game đang mở** trong menu khay hệ thống.
 - **Giao diện overlay mượt, chuẩn tiếng Việt**: dùng cửa sổ phân lớp 32-bit alpha (`UpdateLayeredWindow`) với thẻ bo góc khử răng cưa, viền mảnh, đổ bóng mềm và **nhúng sẵn phông chữ `Be Vietnam Pro`** tối ưu dấu tiếng Việt (hỗ trợ đặt thêm `font.ttf` tùy ý cạnh `DichGame.exe`).
-- **Tùy chỉnh trực tiếp qua Khay hệ thống (System Tray)**: chuột phải biểu tượng ở góc dưới phải màn hình để đổi giao diện (*Thủy mặc Kim* / *Tối tối giản* / *Đen đặc*), độ mờ (72% / 88% / 97%), phông chữ, cỡ chữ, nguồn dịch, mở bảng thuật ngữ hoặc xóa cache.
+- **Tùy chỉnh trực tiếp qua Khay hệ thống (System Tray)**: chuột phải biểu tượng ở góc dưới phải màn hình để đổi chế độ quét, giao diện (*Thủy mặc Kim* / *Tối tối giản* / *Đen đặc*), độ mờ (72% / 88% / 97%), phông chữ, cỡ chữ, nguồn dịch, mở bảng thuật ngữ hoặc xóa cache.
 - **Tự nhớ cấu hình (`cau_hinh.ini`)**: vùng quét và thiết lập giao diện được lưu lại tự động cho lần mở sau.
 - **Dịch đè thông minh & không tràn**: tự co cỡ chữ cho vừa chữ gốc, nút ngắn giữ khung gọn gàng không đè nút bên cạnh, tự kẹp trong màn hình và tránh chồng đè giữa các dòng menu.
 - **Bấm xuyên qua**: khung dịch không chặn chuột, bạn vẫn bấm vào game bình thường.
@@ -50,19 +51,19 @@ copy target\release\dichgame.exe ..\DichGame.exe
 Đóng gói bản phát hành (cần thêm [Inno Setup 6](https://jrsoftware.org/isinfo.php)):
 
 ```powershell
-powershell -ExecutionPolicy Bypass -File dong_goi.ps1 1.2.0
+powershell -ExecutionPolicy Bypass -File dong_goi.ps1 1.3.0
 ```
 
 ## Sử dụng
 
 1. Trong game, chọn chế độ hiển thị **Windowed** hoặc **Borderless**. Ở chế độ Fullscreen thật, game sẽ che khung dịch.
-2. Chạy `DichGame.exe`.
-3. Nhấn **F8**, rồi kéo chuột quanh vùng có chữ cần dịch (khung kéo chống nháy kèm kích thước `W × H px`). Nhấn Esc hoặc chuột phải để hủy.
-4. Bản dịch hiện đè lên đúng chỗ từng cụm chữ gốc và tự cập nhật khi chữ thay đổi.
+2. Chạy `DichGame.exe`: mặc định app **tự động dịch toàn màn hình** luôn.
+3. Khi cần nhẹ máy tối đa lúc combat, nhấn **F7** để tắt nhanh toàn màn hình (hoặc nhấn **F8** khoanh riêng ô phụ đề).
 
 | Phím | Tác dụng |
 |---|---|
-| **F8** | Chọn (lại) vùng chữ cần dịch |
+| **F7** | Bật / tắt nhanh dịch toàn màn hình (tránh lag combat) |
+| **F8** | Chọn vùng chữ riêng (vd chỉ khung phụ đề) |
 | **F9** | Tạm dừng / tiếp tục (tạm dừng thì bản dịch ẩn đi, thấy lại chữ gốc) |
 | **F10** | Thoát |
 

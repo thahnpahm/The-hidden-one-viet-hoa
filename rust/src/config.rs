@@ -109,8 +109,35 @@ impl TranslateEngine {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CaptureMode {
+    FullScreen,
+    ActiveWindow,
+    Region,
+}
+
+impl CaptureMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::FullScreen => "fullscreen",
+            Self::ActiveWindow => "active_window",
+            Self::Region => "region",
+        }
+    }
+
+    pub fn from_str(s: &str) -> Self {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "active_window" => Self::ActiveWindow,
+            "region" => Self::Region,
+            _ => Self::FullScreen,
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct Config {
+    pub mode: CaptureMode,
+    pub preferred_auto_mode: CaptureMode,
     pub region: Option<RECT>,
     pub theme: Theme,
     pub opacity: u8,
@@ -122,6 +149,8 @@ pub struct Config {
 impl Default for Config {
     fn default() -> Self {
         Self {
+            mode: CaptureMode::FullScreen,
+            preferred_auto_mode: CaptureMode::FullScreen,
             region: None,
             theme: Theme::InkGold,
             opacity: 225,
@@ -151,6 +180,7 @@ impl Config {
 
     pub fn parse(content: &str) -> Self {
         let mut cfg = Self::default();
+        let mut has_mode = false;
         for raw in content.lines() {
             let line = raw.trim();
             if line.is_empty() || line.starts_with('#') || line.starts_with(';') {
@@ -159,6 +189,16 @@ impl Config {
             let Some((k, v)) = line.split_once('=') else { continue };
             let (k, v) = (k.trim(), v.trim());
             match k {
+                "mode" => {
+                    cfg.mode = CaptureMode::from_str(v);
+                    has_mode = true;
+                }
+                "preferred_auto_mode" => {
+                    let m = CaptureMode::from_str(v);
+                    if matches!(m, CaptureMode::FullScreen | CaptureMode::ActiveWindow) {
+                        cfg.preferred_auto_mode = m;
+                    }
+                }
                 "region" => cfg.region = parse_rect(v),
                 "theme" => cfg.theme = Theme::from_str(v),
                 "opacity" => {
@@ -178,6 +218,13 @@ impl Config {
                 _ => {}
             }
         }
+        // Tương thích bản 1.2.0: nếu có sẵn `region=` mà chưa có `mode=`, giữ nguyên chế độ vùng chọn.
+        if !has_mode && cfg.region.is_some() {
+            cfg.mode = CaptureMode::Region;
+        }
+        if matches!(cfg.mode, CaptureMode::FullScreen | CaptureMode::ActiveWindow) {
+            cfg.preferred_auto_mode = cfg.mode;
+        }
         cfg
     }
 
@@ -188,12 +235,16 @@ impl Config {
         };
         format!(
             "# Cấu hình The Hidden One - Việt hóa\n\
+             mode={}\n\
+             preferred_auto_mode={}\n\
              region={region_line}\n\
              theme={}\n\
              opacity={}\n\
              font={}\n\
              font_scale={:.2}\n\
              engine={}\n",
+            self.mode.as_str(),
+            self.preferred_auto_mode.as_str(),
             self.theme.as_str(),
             self.opacity,
             self.font.as_str(),

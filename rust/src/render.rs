@@ -541,8 +541,8 @@ fn blend_over(canvas: &mut [u8], cw: i32, x: i32, y: i32, sr: f32, sg: f32, sb: 
     canvas[idx + 3] = (oa * 255.0).round() as u8;
 }
 
-/// Vẽ chữ lên DIB tạm nền đen để lấy độ phủ khử răng cưa chuẩn xác, rồi ghép bóng đổ chữ + chữ sắc nét.
-unsafe fn compose_texts(
+/// Vẽ chữ lên 1 DIB tạm nhỏ bằng đúng kích thước thẻ lớn nhất (tiết kiệm ~30x RAM/CPU khi toàn màn hình).
+pub unsafe fn compose_texts(
     hdc_ref: windows::Win32::Graphics::Gdi::HDC,
     canvas: &mut [u8],
     cw: i32,
@@ -552,33 +552,48 @@ unsafe fn compose_texts(
     laid: &[Laid],
     cfg: &Config,
 ) {
-    let scratch = create_32bit_dib(hdc_ref, cw, ch);
+    if laid.is_empty() {
+        return;
+    }
+    let max_w = laid
+        .iter()
+        .map(|l| (l.boxr.right - l.boxr.left).max(1))
+        .max()
+        .unwrap_or(1);
+    let max_h = laid
+        .iter()
+        .map(|l| (l.boxr.bottom - l.boxr.top).max(1))
+        .max()
+        .unwrap_or(1);
+
+    let scratch = create_32bit_dib(hdc_ref, max_w, max_h);
     if scratch.bits.is_null() {
         scratch.destroy();
         return;
     }
-    let len = (cw as usize) * (ch as usize) * 4;
-    let sbuf = std::slice::from_raw_parts_mut(scratch.bits, len);
+    let s_stride = max_w as usize;
+    let sbuf = std::slice::from_raw_parts_mut(scratch.bits, s_stride * (max_h as usize) * 4);
 
     SetBkMode(scratch.mem_dc, TRANSPARENT);
     SetTextColor(scratch.mem_dc, COLORREF(0x00FF_FFFF));
 
     for l in laid {
-        sbuf.fill(0);
+        let bw = (l.boxr.right - l.boxr.left).max(1);
+        let bh = (l.boxr.bottom - l.boxr.top).max(1);
+        // Chỉ xóa đúng số dòng cần dùng của thẻ hiện tại thay vì toàn bộ DIB
+        let clear_bytes = s_stride * (bh as usize) * 4;
+        sbuf[..clear_bytes].fill(0);
+
         let f = make_font(l.px, &cfg.font, l.kind != ItemKind::Translation);
         let old = SelectObject(scratch.mem_dc, f.into());
 
-        let bx0 = l.boxr.left - origin_x;
-        let by0 = l.boxr.top - origin_y;
-        let bx1 = l.boxr.right - origin_x;
-        let by1 = l.boxr.bottom - origin_y;
         let pad_x = if l.kind != ItemKind::Translation { PAD_X + 5 } else { PAD_X };
-        let top = by0 + ((by1 - by0 - l.text_h) / 2).max(PAD_Y);
+        let local_top = ((bh - l.text_h) / 2).max(PAD_Y);
         let mut t = RECT {
-            left: bx0 + pad_x,
-            top,
-            right: bx1 - pad_x,
-            bottom: (top + l.text_h + 2).min(by1),
+            left: pad_x,
+            top: local_top,
+            right: (bw - pad_x).max(pad_x + 1),
+            bottom: (local_top + l.text_h + 2).min(bh),
         };
         let align = if l.align_left { DT_LEFT } else { DT_CENTER };
         DrawTextW(
@@ -597,39 +612,51 @@ unsafe fn compose_texts(
             pal.fg.1 as f32 / 255.0,
             pal.fg.2 as f32 / 255.0,
         );
-        let y0 = bx_clamp(t.top - 1, 0, ch);
-        let y1 = bx_clamp(t.bottom + 3, 0, ch);
-        let x0 = bx_clamp(t.left - 1, 0, cw);
-        let x1 = bx_clamp(t.right + 3, 0, cw);
+        let bx0 = l.boxr.left - origin_x;
+        let by0 = l.boxr.top - origin_y;
 
-        // Bóng chữ nhẹ lệch (+1, +1) giúp tách nền cực rõ
-        for py in y0..y1 {
-            for px in x0..x1 {
-                if px > 0 && py > 0 {
-                    let sidx = (((py - 1) as usize) * (cw as usize) + ((px - 1) as usize)) * 4;
-                    let cov = sbuf[sidx + 1] as f32 / 255.0;
-                    if cov > 0.01 {
-                        blend_over(canvas, cw, px, py, 0.0, 0.0, 0.0, cov * 0.72);
-                    }
+        let lx0 = (t.left - 1).max(0);
+        let lx1 = (t.right + 2).min(bw);
+        let ly0 = (t.top - 1).max(0);
+        let ly1 = (t.bottom + 2).min(bh);
+
+        // Bóng chữ nhẹ lệch (+1, +1)
+        for ly in ly0..ly1 {
+            let cy = by0 + ly + 1;
+            if cy < 0 || cy >= ch {
+                continue;
+            }
+            for lx in lx0..lx1 {
+                let cx = bx0 + lx + 1;
+                if cx < 0 || cx >= cw {
+                    continue;
+                }
+                let sidx = ((ly as usize) * s_stride + (lx as usize)) * 4;
+                let cov = sbuf[sidx + 1] as f32 / 255.0;
+                if cov > 0.01 {
+                    blend_over(canvas, cw, cx, cy, 0.0, 0.0, 0.0, cov * 0.72);
                 }
             }
         }
-        // Chữ chính 100% độ nét
-        for py in y0..y1 {
-            for px in x0..x1 {
-                let sidx = ((py as usize) * (cw as usize) + (px as usize)) * 4;
+        // Chữ chính sắc nét
+        for ly in ly0..ly1 {
+            let cy = by0 + ly;
+            if cy < 0 || cy >= ch {
+                continue;
+            }
+            for lx in lx0..lx1 {
+                let cx = bx0 + lx;
+                if cx < 0 || cx >= cw {
+                    continue;
+                }
+                let sidx = ((ly as usize) * s_stride + (lx as usize)) * 4;
                 let cov = sbuf[sidx + 1] as f32 / 255.0;
                 if cov > 0.01 {
-                    blend_over(canvas, cw, px, py, fr, fg, fb, cov);
+                    blend_over(canvas, cw, cx, cy, fr, fg, fb, cov);
                 }
             }
         }
     }
 
     scratch.destroy();
-}
-
-#[inline]
-fn bx_clamp(v: i32, lo: i32, hi: i32) -> i32 {
-    v.max(lo).min(hi)
 }

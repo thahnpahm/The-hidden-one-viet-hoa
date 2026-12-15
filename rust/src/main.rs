@@ -1,5 +1,5 @@
 //! Overlay dịch màn hình Trung -> Việt cho The Hidden One (异人之下).
-//! F8: chọn vùng chữ   F9: tạm dừng/tiếp tục   F10: thoát   Khay hệ thống: chuột phải để chỉnh giao diện/nguồn dịch.
+//! F7: bật/tắt toàn màn hình (tránh lag combat)   F8: chọn vùng chữ   F9: tạm dừng   F10: thoát
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod config;
@@ -29,29 +29,41 @@ use windows::{
     },
 };
 
-use config::{is_region_valid_in, virtual_screen_rect, Config, FontChoice, Theme, TranslateEngine};
-use ocr::{capture_into, hash_frame, is_cjk, lev, make_engine, ocr};
+use config::{
+    is_region_valid_in, virtual_screen_rect, CaptureMode, Config, FontChoice, Theme,
+    TranslateEngine,
+};
+use ocr::{
+    capture_into, foreground_client_rect, foreground_monitor_rect, hash_frame_strided, is_cjk,
+    lev, make_engine, ocr_with_opts, OcrOpts,
+};
 use render::{paint_overlay, register_fonts, Item, ItemKind, STATUS_PX};
 use translate::Translator;
 use tray::{
     open_file_in_shell, show_context_menu, TrayIcon, ID_CLEAR_CACHE, ID_ENG_AUTO, ID_ENG_GOOGLE,
-    ID_ENG_MYMEMORY, ID_FONT_ARIAL, ID_FONT_BVP, ID_FONT_SEGOE, ID_FONT_TAHOMA, ID_OPACITY_72,
-    ID_OPACITY_88, ID_OPACITY_97, ID_OPEN_GLOSS, ID_PAUSE, ID_QUIT, ID_SCALE_LARGE, ID_SCALE_MED,
-    ID_SCALE_SMALL, ID_SELECT, ID_THEME_DARK_MIN, ID_THEME_INK_GOLD, ID_THEME_SOLID_DARK, WM_TRAY,
+    ID_ENG_MYMEMORY, ID_FONT_ARIAL, ID_FONT_BVP, ID_FONT_SEGOE, ID_FONT_TAHOMA,
+    ID_MODE_ACTIVE_WIN, ID_MODE_FULLSCREEN, ID_MODE_REGION, ID_OPACITY_72, ID_OPACITY_88,
+    ID_OPACITY_97, ID_OPEN_GLOSS, ID_PAUSE, ID_QUIT, ID_SCALE_LARGE, ID_SCALE_MED, ID_SCALE_SMALL,
+    ID_SELECT, ID_THEME_DARK_MIN, ID_THEME_INK_GOLD, ID_THEME_SOLID_DARK, ID_TOGGLE_FS, WM_TRAY,
 };
 
-const POLL: Duration = Duration::from_millis(120);
-const FORCE_AFTER: Duration = Duration::from_millis(500);
+const POLL_REGION: Duration = Duration::from_millis(120);
+const POLL_FULL: Duration = Duration::from_millis(180);
+const FORCE_REGION: Duration = Duration::from_millis(500);
+const FORCE_FULL: Duration = Duration::from_millis(900);
+const TOAST_TTL: Duration = Duration::from_secs(4);
 const RETRY: Duration = Duration::from_secs(5);
 const WM_ITEMS: u32 = WM_APP + 1;
 const HK_SELECT: i32 = 1;
 const HK_PAUSE: i32 = 2;
 const HK_QUIT: i32 = 3;
-const HINT: &str = "F8: chọn vùng chữ · F9: tạm dừng · F10: thoát · Chuột phải biểu tượng khay để cài đặt";
+const HK_FULLSCREEN: i32 = 4;
+const HINT: &str = "F7: bật/tắt toàn màn hình · F8: chọn vùng · F9: tạm dừng · F10: thoát";
 
 static CONFIG: Mutex<Option<Config>> = Mutex::new(None);
 static ITEMS: Mutex<Vec<Item>> = Mutex::new(Vec::new());
 static DRAG: Mutex<Option<(POINT, POINT)>> = Mutex::new(None);
+static STATUS_INFO_AT: Mutex<Option<Instant>> = Mutex::new(None);
 static PAUSED: AtomicBool = AtomicBool::new(false);
 static CLEAR_CACHE_REQ: AtomicBool = AtomicBool::new(false);
 static OVERLAY: AtomicIsize = AtomicIsize::new(0);
@@ -64,6 +76,10 @@ unsafe impl Send for TrayPtr {}
 
 fn overlay() -> HWND {
     HWND(OVERLAY.load(Relaxed) as *mut _)
+}
+
+fn select_hwnd() -> HWND {
+    HWND(SELECT.load(Relaxed) as *mut _)
 }
 
 pub fn exe_dir() -> PathBuf {
@@ -85,36 +101,49 @@ fn update_config(f: impl FnOnce(&mut Config)) {
 }
 
 fn set_items(items: Vec<Item>) {
+    *STATUS_INFO_AT.lock().unwrap() = None;
     *ITEMS.lock().unwrap() = items;
     unsafe {
         let _ = PostMessageW(Some(overlay()), WM_ITEMS, WPARAM(0), LPARAM(0));
     }
 }
 
-/// Hiển thị dòng trạng thái ở mép trên vùng quét, hoặc giữa dưới màn hình khi chưa chọn vùng.
+/// Hiển thị dòng trạng thái ở mép trên vùng quét, hoặc giữa dưới màn hình.
 fn set_status(s: &str, kind: ItemKind) {
     if s.is_empty() {
         return set_items(vec![]);
     }
-    let reg = current_config().region;
-    let rect = match reg {
-        Some(r) => RECT {
-            left: r.left,
-            top: r.top,
-            right: r.right.max(r.left + 420),
-            bottom: r.top + STATUS_PX + 10,
+    let cfg = current_config();
+    let rect = match cfg.mode {
+        CaptureMode::Region => match cfg.region {
+            Some(r) => RECT {
+                left: r.left,
+                top: r.top,
+                right: r.right.max(r.left + 420),
+                bottom: r.top + STATUS_PX + 10,
+            },
+            None => default_status_rect(),
         },
-        None => unsafe {
-            let (sw, sh) = (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN));
-            RECT {
-                left: (sw - 780) / 2,
-                top: sh * 3 / 4,
-                right: (sw + 780) / 2,
-                bottom: sh * 3 / 4 + STATUS_PX + 10,
-            }
-        },
+        CaptureMode::FullScreen | CaptureMode::ActiveWindow => default_status_rect(),
     };
-    set_items(vec![Item { rect, line_h: STATUS_PX, text: s.to_string(), kind }]);
+    *ITEMS.lock().unwrap() = vec![Item { rect, line_h: STATUS_PX, text: s.to_string(), kind }];
+    *STATUS_INFO_AT.lock().unwrap() =
+        if kind == ItemKind::StatusInfo { Some(Instant::now()) } else { None };
+    unsafe {
+        let _ = PostMessageW(Some(overlay()), WM_ITEMS, WPARAM(0), LPARAM(0));
+    }
+}
+
+fn default_status_rect() -> RECT {
+    unsafe {
+        let (sw, sh) = (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN));
+        RECT {
+            left: (sw - 860) / 2,
+            top: sh - 120,
+            right: (sw + 860) / 2,
+            bottom: sh - 120 + STATUS_PX + 10,
+        }
+    }
 }
 
 fn main() -> Result<()> {
@@ -136,6 +165,7 @@ fn main() -> Result<()> {
         let dir = exe_dir();
         let _font_handle = register_fonts(&dir);
         let cfg = Config::load(&dir);
+        let start_mode = cfg.mode;
         let has_saved_region = cfg.region.is_some();
         *CONFIG.lock().unwrap() = Some(cfg);
 
@@ -176,6 +206,7 @@ fn main() -> Result<()> {
 
         let mut failed_keys = Vec::new();
         for (id, vk, label) in [
+            (HK_FULLSCREEN, VK_F7, "F7"),
             (HK_SELECT, VK_F8, "F8"),
             (HK_PAUSE, VK_F9, "F9"),
             (HK_QUIT, VK_F10, "F10"),
@@ -192,13 +223,20 @@ fn main() -> Result<()> {
                 ),
                 ItemKind::StatusError,
             );
-        } else if has_saved_region {
-            set_status(
-                "Đã khôi phục vùng dịch cũ · F8 chọn lại · F9 tạm dừng",
-                ItemKind::StatusInfo,
-            );
         } else {
-            set_status(HINT, ItemKind::StatusInfo);
+            let msg = match start_mode {
+                CaptureMode::FullScreen => {
+                    "Đang dịch toàn màn hình · F7 tắt khi combat · F8 chọn vùng · F9 tạm dừng"
+                }
+                CaptureMode::ActiveWindow => {
+                    "Đang dịch theo cửa sổ game · F7 tắt khi combat · F8 chọn vùng"
+                }
+                CaptureMode::Region if has_saved_region => {
+                    "Đã khôi phục vùng dịch cũ · F7 bật toàn màn hình · F8 chọn lại"
+                }
+                CaptureMode::Region => HINT,
+            };
+            set_status(msg, ItemKind::StatusInfo);
         }
 
         thread::spawn(worker);
@@ -220,16 +258,81 @@ fn toggle_pause() {
     GEN.fetch_add(1, Relaxed);
     if p {
         set_status("Tạm dừng · Nhấn F9 để tiếp tục", ItemKind::StatusPaused);
-    } else if current_config().region.is_none() {
-        set_status(HINT, ItemKind::StatusInfo);
     } else {
-        set_status("", ItemKind::StatusInfo);
+        let cfg = current_config();
+        if cfg.mode == CaptureMode::Region && cfg.region.is_none() {
+            set_status(HINT, ItemKind::StatusInfo);
+        } else {
+            set_status("", ItemKind::StatusInfo);
+        }
     }
+}
+
+/// Bật / tắt nhanh chế độ tự dịch toàn màn hình bằng phím F7 để tránh lag khi vào combat.
+fn toggle_fullscreen() {
+    let cfg = current_config();
+    let is_auto_active = !PAUSED.load(Relaxed)
+        && matches!(cfg.mode, CaptureMode::FullScreen | CaptureMode::ActiveWindow);
+    if is_auto_active {
+        if cfg.region.is_some() {
+            update_config(|c| c.mode = CaptureMode::Region);
+            GEN.fetch_add(1, Relaxed);
+            set_status(
+                "Đã tắt toàn màn hình -> dùng vùng chọn (nhẹ cho combat) · F7 bật lại",
+                ItemKind::StatusInfo,
+            );
+        } else {
+            PAUSED.store(true, Relaxed);
+            GEN.fetch_add(1, Relaxed);
+            set_status(
+                "Đã tắt dịch toàn màn hình (chống lag combat) · F7 bật lại",
+                ItemKind::StatusPaused,
+            );
+        }
+    } else {
+        let target = cfg.preferred_auto_mode;
+        update_config(|c| c.mode = target);
+        PAUSED.store(false, Relaxed);
+        GEN.fetch_add(1, Relaxed);
+        set_status(
+            "Đã bật dịch toàn màn hình · F7 tắt nhanh khi vào combat",
+            ItemKind::StatusInfo,
+        );
+    }
+}
+
+fn switch_mode(mode: CaptureMode) {
+    if mode == CaptureMode::Region && current_config().region.is_none() {
+        unsafe {
+            if SELECT.load(Relaxed) == 0 {
+                open_select();
+            }
+        }
+        return;
+    }
+    update_config(|c| {
+        c.mode = mode;
+        if matches!(mode, CaptureMode::FullScreen | CaptureMode::ActiveWindow) {
+            c.preferred_auto_mode = mode;
+        }
+    });
+    PAUSED.store(false, Relaxed);
+    GEN.fetch_add(1, Relaxed);
+    let msg = match mode {
+        CaptureMode::FullScreen => "Chế độ: Toàn màn hình · F7 tắt khi combat",
+        CaptureMode::ActiveWindow => "Chế độ: Theo cửa sổ game · F7 tắt khi combat",
+        CaptureMode::Region => "Chế độ: Vùng tự chọn (nhẹ) · F7 bật lại toàn màn hình",
+    };
+    set_status(msg, ItemKind::StatusInfo);
 }
 
 unsafe fn handle_tray_command(h: HWND, cmd: u32) {
     let mut repaint = false;
     match cmd {
+        ID_TOGGLE_FS => toggle_fullscreen(),
+        ID_MODE_FULLSCREEN => switch_mode(CaptureMode::FullScreen),
+        ID_MODE_ACTIVE_WIN => switch_mode(CaptureMode::ActiveWindow),
+        ID_MODE_REGION => switch_mode(CaptureMode::Region),
         ID_SELECT if SELECT.load(Relaxed) == 0 => open_select(),
         ID_PAUSE => toggle_pause(),
         ID_THEME_INK_GOLD => {
@@ -320,6 +423,7 @@ extern "system" fn overlay_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRES
             }
             WM_HOTKEY => {
                 match wp.0 as i32 {
+                    HK_FULLSCREEN => toggle_fullscreen(),
                     HK_SELECT if SELECT.load(Relaxed) == 0 => open_select(),
                     HK_PAUSE => toggle_pause(),
                     HK_QUIT => PostQuitMessage(0),
@@ -342,7 +446,7 @@ extern "system" fn overlay_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRES
                 LRESULT(0)
             }
             WM_DESTROY => {
-                for id in [HK_SELECT, HK_PAUSE, HK_QUIT] {
+                for id in [HK_FULLSCREEN, HK_SELECT, HK_PAUSE, HK_QUIT] {
                     let _ = UnregisterHotKey(Some(h), id);
                 }
                 if let Some(mut tray) = TRAY.lock().unwrap().take() {
@@ -418,7 +522,10 @@ extern "system" fn select_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
                         bottom: a.y.max(b.y),
                     };
                     if is_region_valid_in(r, virtual_screen_rect()) {
-                        update_config(|c| c.region = Some(r));
+                        update_config(|c| {
+                            c.region = Some(r);
+                            c.mode = CaptureMode::Region;
+                        });
                         PAUSED.store(false, Relaxed);
                         GEN.fetch_add(1, Relaxed);
                         set_status("", ItemKind::StatusInfo);
@@ -565,7 +672,9 @@ fn worker() {
     let mut empty_streak: u8 = 0;
 
     loop {
-        thread::sleep(POLL);
+        let cfg = current_config();
+        let is_full = matches!(cfg.mode, CaptureMode::FullScreen | CaptureMode::ActiveWindow);
+        thread::sleep(if is_full { POLL_FULL } else { POLL_REGION });
 
         if CLEAR_CACHE_REQ.swap(false, Relaxed) {
             tr.clear_cache();
@@ -582,21 +691,45 @@ fn worker() {
         if PAUSED.load(Relaxed) {
             continue;
         }
-        let Some(r) = cfg.region else { continue };
+
+        // Tự động ẩn thẻ thông báo ngắn sau vài giây nếu màn hình chưa có chữ dịch mới
+        if last_text.is_empty() {
+            let expired = STATUS_INFO_AT
+                .lock()
+                .unwrap()
+                .is_some_and(|at| at.elapsed() >= TOAST_TTL);
+            if expired {
+                set_items(vec![]);
+            }
+        }
+
+        let (target_rect, is_full_mode) = match cfg.mode {
+            CaptureMode::FullScreen => {
+                (Some(foreground_monitor_rect(overlay(), select_hwnd())), true)
+            }
+            CaptureMode::ActiveWindow => {
+                (foreground_client_rect(overlay(), select_hwnd()), true)
+            }
+            CaptureMode::Region => (cfg.region, false),
+        };
+        let Some(r) = target_rect else { continue };
         if capture_into(r, &mut px_buf).is_err() {
             continue;
         }
 
-        let hsh = hash_frame(&px_buf);
+        let stride = if is_full_mode { 8 } else { 1 };
+        let hsh = hash_frame_strided(&px_buf, stride);
         let stable = hsh == prev;
         prev = hsh;
+        let force_after = if is_full_mode { FORCE_FULL } else { FORCE_REGION };
         let retry = retry_at.is_some_and(|t| Instant::now() >= t);
-        if (hsh == last_ocr && !retry) || !(stable || last_at.elapsed() >= FORCE_AFTER) {
+        if (hsh == last_ocr && !retry) || !(stable || last_at.elapsed() >= force_after) {
             continue;
         }
         (last_ocr, last_at, retry_at) = (hsh, Instant::now(), None);
 
-        let paras = match ocr(&engine, &px_buf, r.right - r.left, r.bottom - r.top) {
+        let opts = if is_full_mode { OcrOpts::fullscreen() } else { OcrOpts::region() };
+        let paras = match ocr_with_opts(&engine, &px_buf, r.right - r.left, r.bottom - r.top, opts) {
             Ok(p) => p,
             Err(e) => {
                 retry_at = Some(Instant::now() + RETRY);
@@ -683,8 +816,8 @@ mod tests {
     use crate::glossary::{
         lookup_exact, needs_translation, parse_glossary, postprocess_vi, protect, restore, token,
     };
-    use crate::ocr::{clean, join_lines, join_paras, Para};
-    use crate::render::{compose_cards, fit, make_font, resolve_overlaps, Laid, MIN_PX};
+    use crate::ocr::{bgra_to_rgb_scaled, clean, join_lines, join_paras, Para};
+    use crate::render::{compose_cards, compose_texts, fit, make_font, resolve_overlaps, Laid, MIN_PX};
     use crate::translate::{
         build_http_agent, chunks, google_clients5_post, load_cache, mymemory_translate,
         sanitize_tsv, split_translate, BATCH_CHARS,
@@ -782,7 +915,15 @@ mod tests {
 
     #[test]
     fn config_and_cache() {
+        // Mặc định khi mở lần đầu là FullScreen; nếu có `region=` cũ mà không ghi `mode=` thì giữ Region.
+        let fresh = Config::parse("");
+        assert_eq!(fresh.mode, CaptureMode::FullScreen);
+        let legacy = Config::parse("region=10,20,300,200\n");
+        assert_eq!(legacy.mode, CaptureMode::Region);
+
         let mut cfg = Config::default();
+        cfg.mode = CaptureMode::ActiveWindow;
+        cfg.preferred_auto_mode = CaptureMode::ActiveWindow;
         cfg.region = Some(RECT { left: 100, top: 800, right: 1800, bottom: 1020 });
         cfg.theme = Theme::DarkMinimal;
         cfg.opacity = 185;
@@ -791,6 +932,8 @@ mod tests {
         cfg.engine = TranslateEngine::MyMemoryOnly;
 
         let parsed = Config::parse(&cfg.serialize());
+        assert_eq!(parsed.mode, CaptureMode::ActiveWindow);
+        assert_eq!(parsed.preferred_auto_mode, CaptureMode::ActiveWindow);
         assert_eq!(parsed.theme, Theme::DarkMinimal);
         assert_eq!(parsed.opacity, 185);
         assert_eq!(parsed.font, FontChoice::SegoeUI);
@@ -798,6 +941,24 @@ mod tests {
         assert_eq!(parsed.engine, TranslateEngine::MyMemoryOnly);
         let r = parsed.region.unwrap();
         assert_eq!((r.left, r.top, r.right, r.bottom), (100, 800, 1800, 1020));
+
+        // Kiểm thử thu nhỏ ảnh toàn màn hình & băm strided
+        let big = vec![0u8; 1920 * 1080 * 4];
+        let (rgb_big, sw, sh, sc) = bgra_to_rgb_scaled(&big, 1920, 1080, 1440);
+        assert_eq!((sw, sh), (1440, 810));
+        assert!((sc - 0.75).abs() < 0.01);
+        assert_eq!(rgb_big.len(), 1440 * 810 * 3);
+
+        let small = vec![0u8; 800 * 90 * 4];
+        let (_, sw2, sh2, sc2) = bgra_to_rgb_scaled(&small, 800, 90, 1440);
+        assert_eq!((sw2, sh2), (800, 90));
+        assert_eq!(sc2, 1.0);
+
+        let mut f1 = vec![0u8; 64 * 4];
+        let h1 = hash_frame_strided(&f1, 8);
+        f1[0] = 255;
+        let h2 = hash_frame_strided(&f1, 8);
+        assert_ne!(h1, h2);
 
         let mon = RECT { left: 0, top: 0, right: 1920, bottom: 1080 };
         assert!(!is_region_valid_in(RECT { left: 2500, top: 100, right: 2900, bottom: 300 }, mon));
@@ -1067,6 +1228,22 @@ mod tests {
                 Item { rect: RECT { left: 60, top: 160, right: 560, bottom: 190 }, line_h: STATUS_PX, text: "Lỗi OCR: Đang thử lại sau 5 giây".into(), kind: ItemKind::StatusError },
             ],
         );
+
+        // 5. Mô phỏng Toàn màn hình (HUD trên, menu trái, phụ đề dưới) kiểm tra DIB nén
+        save_scene_preview(
+            &out_dir.join("preview_fullscreen_layout.png"),
+            1280,
+            720,
+            &Config::default(),
+            &[
+                Item { rect: RECT { left: 40, top: 28, right: 200, bottom: 58 }, line_h: 24, text: "Trương Sở Lam".into(), kind: ItemKind::Translation },
+                Item { rect: RECT { left: 1080, top: 28, right: 1230, bottom: 58 }, line_h: 22, text: "Chế độ cốt truyện".into(), kind: ItemKind::Translation },
+                Item { rect: RECT { left: 60, top: 180, right: 240, bottom: 218 }, line_h: 26, text: "Kim Quang Chú".into(), kind: ItemKind::Translation },
+                Item { rect: RECT { left: 60, top: 230, right: 240, bottom: 268 }, line_h: 26, text: "Dương Ngũ Lôi".into(), kind: ItemKind::Translation },
+                Item { rect: RECT { left: 60, top: 280, right: 240, bottom: 318 }, line_h: 26, text: "Khí Thể Nguyên Lưu".into(), kind: ItemKind::Translation },
+                Item { rect: RECT { left: 260, top: 585, right: 1020, bottom: 655 }, line_h: 28, text: "Lão Thiên Sư: Đừng giữ sức nữa, cứ thi triển toàn bộ bản lĩnh ở La Thiên Đại Tiếu đi!".into(), kind: ItemKind::Translation },
+            ],
+        );
     }
 
     fn save_scene_preview(path: &Path, w: i32, h: i32, cfg: &Config, items: &[Item]) {
@@ -1093,72 +1270,7 @@ mod tests {
 
             let mut overlay_bgra = vec![0u8; (w * h * 4) as usize];
             compose_cards(&mut overlay_bgra, w, h, 0, 0, &laid, cfg);
-
-            // Chạy cùng pipeline chữ như runtime
-            let mem_dc = CreateCompatibleDC(Some(hdc));
-            let bi = BITMAPINFO {
-                bmiHeader: BITMAPINFOHEADER {
-                    biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
-                    biWidth: w,
-                    biHeight: -h,
-                    biPlanes: 1,
-                    biBitCount: 32,
-                    biCompression: BI_RGB.0,
-                    ..Default::default()
-                },
-                ..Default::default()
-            };
-            let mut ptr: *mut std::ffi::c_void = std::ptr::null_mut();
-            let bmp = CreateDIBSection(Some(hdc), &bi, DIB_RGB_COLORS, &mut ptr, None, 0).unwrap();
-            let old = SelectObject(mem_dc, bmp.into());
-            let sbuf = std::slice::from_raw_parts_mut(ptr as *mut u8, (w * h * 4) as usize);
-            SetBkMode(mem_dc, TRANSPARENT);
-            SetTextColor(mem_dc, COLORREF(0x00FF_FFFF));
-
-            for l in &laid {
-                sbuf.fill(0);
-                let f = make_font(l.px, &cfg.font, l.kind != ItemKind::Translation);
-                let of = SelectObject(mem_dc, f.into());
-                let pad_x = if l.kind != ItemKind::Translation { render::PAD_X + 5 } else { render::PAD_X };
-                let top = l.boxr.top + ((l.boxr.bottom - l.boxr.top - l.text_h) / 2).max(render::PAD_Y);
-                let mut t = RECT {
-                    left: l.boxr.left + pad_x,
-                    top,
-                    right: l.boxr.right - pad_x,
-                    bottom: (top + l.text_h + 2).min(l.boxr.bottom),
-                };
-                let align = if l.align_left { DT_LEFT } else { DT_CENTER };
-                DrawTextW(mem_dc, &mut l.text.clone(), &mut t, DT_WORDBREAK | align | DT_NOPREFIX);
-                let _ = GdiFlush();
-                SelectObject(mem_dc, of);
-                let _ = DeleteObject(f.into());
-
-                let (fr, fg, fb) = match l.kind {
-                    ItemKind::Translation => (247.0 / 255.0, 244.0 / 255.0, 236.0 / 255.0),
-                    ItemKind::StatusInfo => (235.0 / 255.0, 245.0 / 255.0, 1.0),
-                    ItemKind::StatusPaused => (1.0, 244.0 / 255.0, 214.0 / 255.0),
-                    ItemKind::StatusError => (1.0, 228.0 / 255.0, 228.0 / 255.0),
-                };
-                for py in (t.top - 1).max(0)..(t.bottom + 3).min(h) {
-                    for px in (t.left - 1).max(0)..(t.right + 3).min(w) {
-                        if px > 0 && py > 0 {
-                            let si = (((py - 1) * w + (px - 1)) * 4) as usize;
-                            let cov = sbuf[si + 1] as f32 / 255.0;
-                            if cov > 0.01 {
-                                blend_pma(&mut overlay_bgra, w, px, py, 0.0, 0.0, 0.0, cov * 0.72);
-                            }
-                        }
-                        let si = ((py * w + px) * 4) as usize;
-                        let cov = sbuf[si + 1] as f32 / 255.0;
-                        if cov > 0.01 {
-                            blend_pma(&mut overlay_bgra, w, px, py, fr, fg, fb, cov);
-                        }
-                    }
-                }
-            }
-            SelectObject(mem_dc, old);
-            let _ = DeleteObject(bmp.into());
-            let _ = DeleteDC(mem_dc);
+            compose_texts(hdc, &mut overlay_bgra, w, h, 0, 0, &laid, cfg);
             ReleaseDC(None, hdc);
 
             // Trộn overlay premultiplied BGRA lên nền game RGBA giả lập
@@ -1181,20 +1293,6 @@ mod tests {
             }
         }
         write_png(path, w as u32, h as u32, &rgba);
-    }
-
-    fn blend_pma(buf: &mut [u8], w: i32, x: i32, y: i32, r: f32, g: f32, b: f32, a: f32) {
-        let i = ((y * w + x) * 4) as usize;
-        let db = buf[i] as f32 / 255.0;
-        let dg = buf[i + 1] as f32 / 255.0;
-        let dr = buf[i + 2] as f32 / 255.0;
-        let da = buf[i + 3] as f32 / 255.0;
-        let inv = 1.0 - a;
-        let oa = (a + da * inv).clamp(0.0, 1.0);
-        buf[i] = ((b * a + db * inv).clamp(0.0, oa) * 255.0).round() as u8;
-        buf[i + 1] = ((g * a + dg * inv).clamp(0.0, oa) * 255.0).round() as u8;
-        buf[i + 2] = ((r * a + dr * inv).clamp(0.0, oa) * 255.0).round() as u8;
-        buf[i + 3] = (oa * 255.0).round() as u8;
     }
 
     fn write_png(path: &Path, w: u32, h: u32, rgba: &[u8]) {

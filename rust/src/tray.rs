@@ -19,7 +19,7 @@ use windows::Win32::{
     },
 };
 
-use crate::config::{Config, FontChoice, Theme, TranslateEngine};
+use crate::config::{CaptureMode, Config, FontChoice, Theme, TranslateEngine};
 
 pub const WM_TRAY: u32 = windows::Win32::UI::WindowsAndMessaging::WM_APP + 2;
 
@@ -28,6 +28,11 @@ pub const ID_PAUSE: u32 = 1002;
 pub const ID_OPEN_GLOSS: u32 = 1003;
 pub const ID_CLEAR_CACHE: u32 = 1004;
 pub const ID_QUIT: u32 = 1005;
+pub const ID_TOGGLE_FS: u32 = 1006;
+
+pub const ID_MODE_FULLSCREEN: u32 = 1051;
+pub const ID_MODE_ACTIVE_WIN: u32 = 1052;
+pub const ID_MODE_REGION: u32 = 1053;
 
 pub const ID_THEME_INK_GOLD: u32 = 1101;
 pub const ID_THEME_DARK_MIN: u32 = 1102;
@@ -79,7 +84,7 @@ impl TrayIcon {
 
 unsafe fn make_nid(hwnd: HWND, hicon: HICON) -> NOTIFYICONDATAW {
     let mut tip = [0u16; 128];
-    let s: Vec<u16> = "The Hidden One - Việt hóa (F8 chọn vùng · F9 tạm dừng · F10 thoát)".encode_utf16().collect();
+    let s: Vec<u16> = "The Hidden One - Việt hóa (F7 toàn màn hình · F8 chọn vùng · F9 tạm dừng · F10 thoát)".encode_utf16().collect();
     let n = s.len().min(127);
     tip[..n].copy_from_slice(&s[..n]);
     NOTIFYICONDATAW {
@@ -171,9 +176,18 @@ unsafe fn add_sub(
 
 pub unsafe fn show_context_menu(hwnd: HWND, paused: bool, cfg: &Config) {
     let Ok(menu) = CreatePopupMenu() else { return };
+    let fs_active = !paused && matches!(cfg.mode, CaptureMode::FullScreen | CaptureMode::ActiveWindow);
+    add_item(menu, ID_TOGGLE_FS, "Bật/Tắt dịch toàn màn hình (F7)", fs_active);
     add_item(menu, ID_SELECT, "Chọn vùng dịch (F8)", false);
     add_item(menu, ID_PAUSE, "Tạm dừng (F9)", paused);
     let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
+
+    if let Ok(sub_mode) = CreatePopupMenu() {
+        add_item(sub_mode, ID_MODE_FULLSCREEN, "Toàn màn hình (Mặc định)", cfg.mode == CaptureMode::FullScreen);
+        add_item(sub_mode, ID_MODE_ACTIVE_WIN, "Theo cửa sổ game đang mở", cfg.mode == CaptureMode::ActiveWindow);
+        add_item(sub_mode, ID_MODE_REGION, "Vùng tự chọn (F8 - nhẹ khi combat)", cfg.mode == CaptureMode::Region);
+        add_sub(menu, sub_mode, "Chế độ quét");
+    }
 
     if let Ok(sub_theme) = CreatePopupMenu() {
         add_item(sub_theme, ID_THEME_INK_GOLD, "Thủy mặc Kim (Mặc định)", cfg.theme == Theme::InkGold);
