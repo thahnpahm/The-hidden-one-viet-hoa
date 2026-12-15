@@ -11,25 +11,29 @@ CHUẨN BỊ 1 LẦN (nếu thư mục chưa có models\ và onnxruntime.dll)
 
 DÙNG
   1. Game để chế độ Windowed / Borderless (Fullscreen thật sẽ che bản dịch).
-  2. Chạy DichGame.exe.
-  3. F8 -> kéo chuột quanh vùng có chữ cần dịch (Esc hoặc chuột phải để huỷ).
+  2. Chạy DichGame.exe (biểu tượng chữ V sẽ hiện ở khay hệ thống góc dưới phải).
+  3. F8 -> kéo chuột quanh vùng có chữ cần dịch (Esc hoặc chuột phải để hủy).
   4. Bản dịch hiện đè lên đúng chỗ từng cụm chữ gốc, tự đổi khi chữ đổi.
      Khung dịch không chặn chuột: vẫn bấm vào game bình thường.
+  5. Vùng chọn và giao diện tự động lưu vào cau_hinh.ini để lần sau mở lại dùng ngay.
 
-PHÍM
-  F8   chọn lại vùng
-  F9   tạm dừng / tiếp tục (tạm dừng thì thấy lại chữ gốc)
-  F10  thoát
+PHÍM TẮT
+  F8   Chọn lại vùng dịch
+  F9   Tạm dừng / tiếp tục (tạm dừng thì thấy lại chữ gốc)
+  F10  Thoát
 
-THUẬT NGỮ: thuat_ngu.txt
-  Mỗi dòng:  中文=Tiếng Việt   (sửa khi đang chơi là có hiệu lực ngay)
-  Chỉ thêm tên riêng / chiêu thức; từ thường Google đã dịch đúng thì đừng thêm.
+KHAY HỆ THỐNG (chuột phải biểu tượng gần đồng hồ Windows)
+  - Đổi giao diện: Thủy mặc Kim (mặc định) / Tối tối giản / Đen đặc
+  - Đổi độ mờ nền: 72% / 88% / 97%
+  - Đổi phông chữ (nhúng sẵn Be Vietnam Pro, hoặc đặt font.ttf cạnh DichGame.exe) & cỡ chữ
+  - Đổi nguồn dịch: Tự động (Google gtx -> Google clients5 -> MyMemory) / Chỉ Google / Chỉ MyMemory
+  - Mở nhanh thuat_ngu.txt hoặc xóa cache.tsv
+
+THUẬT NGỮ: thuat_ngu.txt (sửa khi đang chơi là có hiệu lực ngay)
+  - Khớp nguyên cụm UI (0ms, không gọi mạng):  中文==Tiếng Việt
+  - Tên riêng / chiêu thức trong câu:           中文=Tiếng Việt
+  - Không thêm từ thường vào tầng `=` để bộ dịch giữ nguyên ngữ cảnh.
 
 CACHE: cache.tsv
   Câu đã dịch được lưu lại, lần sau hiện tức thì, không cần mạng.
-  Xoá file này nếu muốn dịch lại từ đầu.
-
-MẸO
-  - Chọn vùng vừa đủ chứa chữ: nhanh hơn, ít đọc nhầm, ít phải gọi Google.
-  - Hiện [lỗi dịch...]: mất mạng hoặc Google tạm chặn (khoảng 100 lần gọi/giờ mỗi mạng).
-    App tự thử lại; bị chặn thì thường vài phút đến một giờ là hết.
+  Chuột phải khay hệ thống -> "Xóa cache dịch" nếu muốn dịch lại từ đầu.

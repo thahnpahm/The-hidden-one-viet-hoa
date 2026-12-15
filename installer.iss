@@ -52,3 +52,4 @@ Filename: "{app}\DichGame.exe"; Description: "{cm:LaunchProgram,{#AppName}}"; Fl
 [UninstallDelete]
 ; file app tự tạo khi chạy
 Type: files; Name: "{app}\cache.tsv"
+Type: files; Name: "{app}\cau_hinh.ini"

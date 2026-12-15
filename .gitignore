@@ -1,6 +1,7 @@
 rust/target/
 *.exe
 cache.tsv
+cau_hinh.ini
 # tải bằng chuan_bi.ps1
 models/
 *.dll

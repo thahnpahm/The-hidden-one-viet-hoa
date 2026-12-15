@@ -1,47 +1,272 @@
-# Bảng thuật ngữ: mỗi dòng  chữ Trung=tiếng Việt
+# Bảng thuật ngữ 2 tầng cho The Hidden One (异人之下 / Nhất Nhân Chi Hạ)
 # Sửa file này khi đang chơi là có hiệu lực ngay (không cần mở lại app).
-# Từ dài được khớp trước, nên "张楚岚" thắng "张楚".
+#
+# Tầng 1 (`==`): khớp nguyên cụm UI/nút bấm/menu -> hiển thị ngay lập tức (0ms, không gọi mạng).
+# Tầng 2 (`=`):  tên nhân vật, chiêu thức, môn phái lồng trong câu thoại (từ dài khớp trước).
+# Lưu ý: KHÔNG thêm từ phổ thông vào tầng `=` vì mã giữ chỗ làm Google/Edge mất ngữ cảnh câu.
 
-# --- Nhân vật (一人之下 / Nhất Nhân Chi Hạ) ---
+# ==============================================================================
+# TẦNG 1: GIAO DIỆN, MENU, CÀI ĐẶT & CHIẾN ĐẤU (khớp nguyên cụm bằng ==)
+# ==============================================================================
+开始游戏==Bắt đầu trò chơi
+继续游戏==Tiếp tục
+重新开始==Chơi lại
+新游戏==Trò chơi mới
+剧情模式==Chế độ cốt truyện
+故事模式==Chế độ cốt truyện
+主线剧情==Cốt truyện chính
+支线任务==Nhiệm vụ phụ
+训练场==Phòng tập
+自由训练==Tập tự do
+排位赛==Đấu hạng
+匹配==Ghép trận
+匹配中==Đang ghép trận
+取消匹配==Hủy ghép trận
+人机对战==Đấu với máy
+好友对战==Đấu với bạn
+对战模式==Chế độ đối kháng
+挑战模式==Chế độ thử thách
+异人联赛==Giải đấu Dị Nhân
+道馆挑战==Thử thách Đạo Quán
+修行==Tu hành
+试炼==Thí luyện
+选择角色==Chọn nhân vật
+更换角色==Đổi nhân vật
+角色详情==Chi tiết nhân vật
+技能介绍==Giới thiệu chiêu thức
+出招表==Bảng chiêu thức
+连招教学==Hướng dẫn chuỗi chiêu
+连招==Chuỗi chiêu
+普通攻击==Đánh thường
+普攻==Đòn thường
+重击==Trọng kích
+绝技==Tuyệt kỹ
+奥义==Áo nghĩa
+秘技==Bí kỹ
+闪避==Né tránh
+完美闪避==Né hoàn hảo
+极限闪避==Né cực hạn
+格挡==Đỡ đòn
+防御==Phòng thủ
+弹反==Phản đòn
+精准格挡==Đỡ chuẩn xác
+破防==Phá thủ
+受身==Thoát khống chế
+倒地受身==Bật dậy
+替身==Thế thân
+投技==Chiêu vật
+抓取==Chụp bắt
+蓄力==Tụ lực
+打断==Ngắt chiêu
+霸体==Bá thể
+无敌==Vô địch
+浮空==Hất tung
+击飞==Đánh bay
+僵直==Cứng đờ
+硬直==Khựng đòn
+连击==Liên kích
+暴击==Chí mạng
+反击==Phản kích
+体力==Thể lực
+能量==Năng lượng
+怒气==Nộ khí
+冷却==Hồi chiêu
+冷却中==Đang hồi chiêu
+冷却时间==Thời gian hồi chiêu
+伤害==Sát thương
+生命值==Sinh lực
+攻击力==Công kích
+防御力==Phòng ngự
+胜利==Chiến thắng
+失败==Thất bại
+平局==Hòa
+回合开始==Bắt đầu hiệp
+准备==Chuẩn bị
+已准备==Đã sẵn sàng
+开始==Bắt đầu
+暂停==Tạm dừng
+继续==Tiếp tục
+确认==Xác nhận
+确定==Đồng ý
+取消==Hủy
+返回==Quay lại
+关闭==Đóng
+跳过==Bỏ qua
+长按跳过==Giữ để bỏ qua
+点击继续==Nhấn để tiếp tục
+下一步==Tiếp theo
+完成==Hoàn tất
+保存==Lưu
+重置==Đặt lại
+恢复默认==Khôi phục mặc định
+应用==Áp dụng
+设置==Cài đặt
+系统设置==Cài đặt hệ thống
+画面==Đồ họa
+画质==Chất lượng hình ảnh
+分辨率==Độ phân giải
+显示模式==Chế độ hiển thị
+全屏==Toàn màn hình
+无边框窗口==Cửa sổ không viền
+窗口化==Cửa sổ
+帧率==Tốc độ khung hình
+垂直同步==Đồng bộ dọc (VSync)
+特效==Hiệu ứng
+阴影==Đổ bóng
+抗锯齿==Khử răng cưa
+音效==Âm thanh
+音量==Âm lượng
+主音量==Âm lượng chính
+背景音乐==Nhạc nền
+语音==Giọng nói
+按键设置==Cài đặt phím
+键位设置==Thiết lập phím
+灵敏度==Độ nhạy
+语言==Ngôn ngữ
+账号==Tài khoản
+背包==Túi đồ
+仓库==Kho đồ
+邮件==Thư
+公告==Thông báo
+活动==Sự kiện
+任务==Nhiệm vụ
+成就==Thành tựu
+图鉴==Từ điển
+排行榜==Bảng xếp hạng
+好友==Bạn bè
+组队==Lập đội
+退出游戏==Thoát game
+返回主界面==Về màn hình chính
+返回登录==Về màn hình đăng nhập
+网络连接中==Đang kết nối mạng
+网络异常==Lỗi kết nối mạng
+加载中==Đang tải...
+
+# ==============================================================================
+# TẦNG 2: NHÂN VẬT, MÔN PHÁI & CHIÊU THỨC (一人之下 / Nhất Nhân Chi Hạ)
+# ==============================================================================
+# --- Nhân vật ---
 张楚岚=Trương Sở Lam
 冯宝宝=Phùng Bảo Bảo
 宝儿姐=chị Bảo Nhi
-王也=Vương Dã
-诸葛青=Gia Cát Thanh
 张灵玉=Trương Linh Ngọc
 老天师=Lão Thiên Sư
 张之维=Trương Chi Duy
+张怀义=Trương Hoài Nghĩa
+张锡林=Trương Tích Lâm
+田晋中=Điền Tấn Trung
+荣山=Vinh Sơn
+王也=Vương Dã
+诸葛青=Gia Cát Thanh
+诸葛白=Gia Cát Bạch
 徐翔=Từ Tường
 徐三=Từ Tam
 徐四=Từ Tứ
 夏禾=Hạ Hòa
 风星潼=Phong Tinh Đồng
+风莎燕=Phong Sa Yến
 风正豪=Phong Chính Hào
 王蔼=Vương Ái
+王并=Vương Tịnh
 吕良=Lã Lương
+吕慈=Lã Từ
 陆瑾=Lục Cẩn
+陆玲珑=Lục Linh Lung
 无根生=Vô Căn Sinh
+苑陶=Uyển Đào
+丁嶋安=Đinh Đảo An
+陈朵=Trần Đóa
+肖自在=Tiêu Tự Tại
+黑管儿=Hắc Quản Nhi
+王震球=Vương Chấn Cầu
+老孟=Lão Mạnh
+马仙洪=Mã Tiên Hồng
+沈冲=Thẩm Xung
+窦梅=Đậu Mai
+高宁=Cao Ninh
+龚庆=Cung Khánh
+涂君房=Đồ Quân Phòng
+贾正亮=Giả Chính Lượng
+柳妍妍=Liễu Nghiên Nghiên
+白式雪=Bạch Thức Tuyết
+枳瑾花=Chỉ Cẩn Hoa
+赵方旭=Triệu Phương Húc
+曲彤=Khúc Đồng
+巴伦=Ba Luân
+火如花=Hỏa Như Hoa
+周圣=Chu Thánh
+阮丰=Nguyễn Phong
+风天养=Phong Thiên Dưỡng
+谷畸亭=Cốc Kỳ Đình
+端木瑛=Đoan Mộc Anh
+郑子布=Trịnh Tử Bố
+魏淑芬=Ngụy Thục Phân
+傅蓉=Phó Dung
+诸葛萌=Gia Cát Manh
+风雅雅=Phong Nhã Nhã
+张才=Trương Tài
 
-# --- Thuật ngữ ---
-# Chỉ thêm tên riêng / chiêu thức. Từ thường mà Google đã dịch đúng (vd 炁 -> khí) thì đừng thêm:
-# thuật ngữ bị thay bằng mã giữ chỗ nên Google mất nghĩa của nó khi dịch phần còn lại của câu.
+# --- Môn phái, tổ chức & địa danh ---
+一人之下=Nhất Nhân Chi Hạ
+龙虎山=Long Hổ Sơn
+天师府=Thiên Sư Phủ
+全性=Toàn Tính
+四张狂=Tứ Trương Cuồng
+哪都通=Na Đô Thông
+天下会=Thiên Hạ Hội
+十佬=Thập Lão
+罗天大醮=La Thiên Đại Tiếu
+武当山=Võ Đang Sơn
+武当=Võ Đang
+诸葛村=Gia Cát Thôn
+碧游村=Bích Du Thôn
+三一门=Tam Nhất Môn
+唐门=Đường Môn
+吕家=Lã Gia
+王家=Vương Gia
+陆家=Lục Gia
+风家=Phong Gia
+火德宗=Hỏa Đức Tông
+甲申之乱=Giáp Thân Chi Loạn
+三十六贼=Tam Thập Lục Tặc
+临时工=Nhân viên thời vụ
+
+# --- Thuật ngữ, dị năng & chiêu thức ---
 异人=dị nhân
+先天一炁=Tiên Thiên Nhất Khí
 金光咒=Kim Quang Chú
+五雷正法=Ngũ Lôi Chính Pháp
 雷法=Lôi Pháp
 阳五雷=Dương Ngũ Lôi
 阴五雷=Âm Ngũ Lôi
-炁体源流=Khí Thể Nguyên Lưu
+阳雷=Dương Lôi
+阴雷=Âm Lôi
+绛宫雷=Giáng Cung Lôi
+水脏雷=Thủy Tạng Lôi
+掌心雷=Chưởng Tâm Lôi
+小白长虫=Tiểu Bạch Trường Trùng
+老农功=Lão Nông Công
 八奇技=Bát Kỳ Kỹ
+炁体源流=Khí Thể Nguyên Lưu
 拘灵遣将=Câu Linh Khiển Tướng
 风后奇门=Phong Hậu Kỳ Môn
+武侯奇门=Vũ Hầu Kỳ Môn
+奇门局=Kỳ Môn Cục
+乱金柝=Loạn Kim Thác
+龟蝇体=Quy Dăng Thể
 神机百炼=Thần Cơ Bách Luyện
+修身炉=Tu Thân Lô
 通天箓=Thông Thiên Lục
 双全手=Song Toàn Thủ
 大罗洞观=Đại La Động Quán
 六库仙贼=Lục Khố Tiên Tặc
-龙虎山=Long Hổ Sơn
-天师府=Thiên Sư Phủ
-全性=Toàn Tính
-哪都通=Na Đô Thông
-十佬=Thập Lão
-罗天大醮=La Thiên Đại Tiếu
+逆生三重=Nghịch Sinh Tam Trọng
+明魂术=Minh Hồn Thuật
+如意劲=Như Ý Kình
+神明灵=Thần Minh Linh
+百步拳=Bách Bộ Quyền
+湘西赶尸=Tương Tây Cản Thi
+蛊身圣童=Cổ Thân Thánh Đồng
+阿威十八式=A Uy Thập Bát Thức
+噬囊=Phệ Nang
+法器=Pháp khí

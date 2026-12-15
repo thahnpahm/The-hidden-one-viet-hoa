@@ -1,11 +1,13 @@
 [package]
 name = "dichgame"
-version = "1.1.0"
+version = "1.2.0"
 edition = "2021"
 
 [dependencies]
-ureq = { version = "2", features = ["json"] }
+ureq = { version = "3", default-features = false, features = ["gzip", "rustls-no-provider", "rustls-webpki-roots"] }
 serde_json = "1"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+webpki-root-certs = "1"
 paddleocr_rs_onnx = "0.2.8"
 image = { version = "0.25", default-features = false }
 # nạp onnxruntime.dll lúc chạy (toolchain GNU không dùng được binary tải sẵn cho MSVC)
@@ -19,7 +21,10 @@ features = [
   "Win32_UI_WindowsAndMessaging",
   "Win32_UI_Input_KeyboardAndMouse",
   "Win32_UI_HiDpi",
+  "Win32_UI_Shell",
   "Win32_System_LibraryLoader",
+  "Win32_System_Threading",
+  "Win32_Security",
 ]
 
 [profile.release]
