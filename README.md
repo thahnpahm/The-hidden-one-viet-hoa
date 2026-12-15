@@ -1,6 +1,6 @@
-# DichGame
+# The Hidden One - Việt hóa
 
-Overlay dịch màn hình game Trung → Việt cho Windows, viết bằng Rust.
+Overlay dịch màn hình cho game **The Hidden One (异人之下)**, Trung → Việt, trên Windows, viết bằng Rust (`DichGame.exe`).
 Không đụng vào file hay tiến trình game: chỉ chụp vùng màn hình, OCR, dịch và hiện khung nổi.
 
 - **OCR**: PaddleOCR PP-OCRv5 (ONNX, chạy offline trên CPU), khoảng 30–200 ms mỗi lần đọc.
