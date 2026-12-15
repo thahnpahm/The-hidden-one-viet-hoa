@@ -1,10 +1,12 @@
 DICH GAME - overlay dịch màn hình Trung -> Việt
 =================================================
 
-CÀI 1 LẦN: gói OCR tiếng Trung của Windows
-  Mở PowerShell bằng "Run as administrator", dán lệnh sau rồi Enter:
+CHUẨN BỊ 1 LẦN (nếu thư mục chưa có models\ và onnxruntime.dll)
+  Cần Python. Mở PowerShell trong thư mục này rồi chạy:
 
-    Add-WindowsCapability -Online -Name "Language.OCR~~~zh-CN~0.0.1.0"
+    powershell -ExecutionPolicy Bypass -File chuan_bi.ps1
+
+  App dùng PaddleOCR PP-OCRv5 chạy offline, không cần gói OCR của Windows.
 
 DÙNG
   1. Game để chế độ Windowed / Borderless (Fullscreen thật sẽ che khung dịch).

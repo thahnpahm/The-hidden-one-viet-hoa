@@ -1,6 +1,9 @@
 rust/target/
 *.exe
 cache.tsv
+# tải bằng chuan_bi.ps1
+models/
+*.dll
 # bản Python cũ, đã thay bằng bản Rust
 dich.py
 chay.bat

@@ -16,18 +16,18 @@ use std::{
     thread,
     time::{Duration, Instant, SystemTime},
 };
+use paddleocr_rs_onnx::{OcrBlock, OcrEngine, OrderBy};
 use windows::{
-    core::{w, Error, Result},
-    Graphics::Imaging::{BitmapAlphaMode, BitmapPixelFormat, SoftwareBitmap},
-    Media::Ocr::OcrEngine,
-    Storage::Streams::DataWriter,
+    core::{w, Result},
     Win32::{
         Foundation::*,
         Graphics::Gdi::*,
-        System::{Com::*, LibraryLoader::GetModuleHandleW},
+        System::LibraryLoader::GetModuleHandleW,
         UI::{HiDpi::*, Input::KeyboardAndMouse::*, WindowsAndMessaging::*},
     },
 };
+
+const MIN_SCORE: f32 = 0.5; // bỏ khối chữ OCR kém tin cậy
 
 const FONT_PX: i32 = 28;
 const PAD: i32 = 12;
@@ -261,10 +261,9 @@ extern "system" fn select_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
 // ---------------- chụp + OCR + dịch ----------------
 
 fn worker() {
-    unsafe { let _ = CoInitializeEx(None, COINIT_MULTITHREADED); }
-    let Ok(engine) = make_engine() else {
-        set_text("Máy chưa có OCR tiếng Trung của Windows. Xem HUONG_DAN.txt để cài (1 lệnh), rồi mở lại app.");
-        return;
+    let engine = match make_engine(&exe_dir()) {
+        Ok(e) => e,
+        Err(e) => { set_text(&format!("Không khởi động được OCR: {e}")); return; }
     };
     let mut tr = Translator::new(&exe_dir());
     let (mut prev, mut last_ocr, mut last_at) = (0u64, 0u64, Instant::now());
@@ -284,7 +283,7 @@ fn worker() {
         last_at = Instant::now();
         let text = match ocr(&engine, &px, r.right - r.left, r.bottom - r.top) {
             Ok(t) => t,
-            Err(e) => { set_text(&format!("[lỗi OCR: {}]", e.message())); continue; }
+            Err(e) => { set_text(&format!("[lỗi OCR: {e}]")); continue; }
         };
         // OCR nhiễu vài ký tự giữa các lần -> coi như cùng câu, khỏi dịch lại/nháy.
         if lev(&text, &last_text) * 10 <= text.chars().count().max(1) && !last_text.is_empty() { continue; }
@@ -293,13 +292,12 @@ fn worker() {
     }
 }
 
-fn make_engine() -> Result<OcrEngine> {
-    for lang in OcrEngine::AvailableRecognizerLanguages()? {
-        if lang.LanguageTag()?.to_string().starts_with("zh") {
-            return OcrEngine::TryCreateFromLanguage(&lang);
-        }
-    }
-    Err(Error::from(E_FAIL))
+/// PP-OCRv5: từ điển 18k chữ, đọc được chữ hiếm như 炁, 醮, 箓 mà Windows OCR bỏ sót.
+fn make_engine(dir: &Path) -> std::result::Result<OcrEngine, String> {
+    // Chỉ nạp DLL; môi trường ONNX do paddleocr_rs_onnx tự tạo.
+    let _ = ort::init_from(dir.join("onnxruntime.dll")).map_err(|e| format!("thiếu onnxruntime.dll ({e})"))?;
+    let read = |f: &str| fs::read(dir.join("models").join(f)).map_err(|e| format!("thiếu models\\{f} ({e})"));
+    OcrEngine::new(&read("det.onnx")?, &read("rec.onnx")?, &read("dict.txt")?).map_err(|e| e.to_string())
 }
 
 fn capture(r: RECT) -> Result<Vec<u8>> {
@@ -328,24 +326,37 @@ fn capture(r: RECT) -> Result<Vec<u8>> {
     Ok(buf)
 }
 
-fn ocr(engine: &OcrEngine, px: &[u8], w: i32, h: i32) -> Result<String> {
-    let dw = DataWriter::new()?;
-    dw.WriteBytes(px)?;
-    let bmp = SoftwareBitmap::CreateCopyWithAlphaFromBuffer(
-        &dw.DetachBuffer()?, BitmapPixelFormat::Bgra8, w, h, BitmapAlphaMode::Ignore)?;
-    let res = engine.RecognizeAsync(&bmp)?.get()?;
-    let mut out = String::new();
-    for line in res.Lines()? {
-        out.push_str(&clean(&line.Text()?.to_string_lossy()));
+fn ocr(engine: &OcrEngine, px: &[u8], w: i32, h: i32) -> std::result::Result<String, String> {
+    let rgb: Vec<u8> = px.chunks_exact(4).flat_map(|p| [p[2], p[1], p[0]]).collect(); // BGRA -> RGB
+    let img = image::RgbImage::from_raw(w as u32, h as u32, rgb).ok_or("ảnh sai kích thước")?;
+    let mut blocks = engine.recognize_all(&image::DynamicImage::ImageRgb8(img), OrderBy::Horizontal)
+        .map_err(|e| e.to_string())?;
+    blocks.retain(|b| b.confidence >= MIN_SCORE);
+    Ok(join_rows(blocks))
+}
+
+/// Gom khối chữ thành hàng (tâm lệch < nửa chiều cao chữ), mỗi hàng đọc trái sang phải.
+fn join_rows(mut blocks: Vec<OcrBlock>) -> String {
+    let cy = |b: &OcrBlock| b.y + b.height / 2.0;
+    blocks.sort_by(|a, b| cy(a).total_cmp(&cy(b)));
+    let mut rows: Vec<Vec<OcrBlock>> = vec![];
+    for b in blocks {
+        match rows.last_mut() {
+            Some(r) if (cy(&b) - cy(&r[0])).abs() < r[0].height / 2.0 => r.push(b),
+            _ => rows.push(vec![b]),
+        }
     }
-    Ok(out)
+    rows.into_iter()
+        .flat_map(|mut r| { r.sort_by(|a, b| a.x.total_cmp(&b.x)); r })
+        .map(|b| clean(&b.text))
+        .collect()
 }
 
 fn is_cjk(c: char) -> bool {
     matches!(c, '\u{4E00}'..='\u{9FFF}' | '\u{3400}'..='\u{4DBF}')
 }
 
-/// Windows OCR chèn dấu cách giữa các chữ Hán -> bỏ đi.
+/// Bỏ dấu cách lạc giữa các chữ Hán.
 fn clean(s: &str) -> String {
     if s.chars().any(is_cjk) { s.chars().filter(|c| !c.is_whitespace()).collect() } else { s.to_string() }
 }
@@ -483,28 +494,13 @@ mod tests {
         assert_eq!(restore(&format!("{} {}", token(0), token(26)), &many), "0 26");
     }
 
-    /// Chụp góc trái trên màn hình và OCR bằng ngôn ngữ đầu tiên có sẵn: `cargo test -- --ignored --nocapture`
-    #[test]
-    #[ignore]
-    fn capture_ocr_smoke() {
-        unsafe { let _ = CoInitializeEx(None, COINIT_MULTITHREADED); }
-        let lang = OcrEngine::AvailableRecognizerLanguages().unwrap().GetAt(0).unwrap();
-        let engine = OcrEngine::TryCreateFromLanguage(&lang).unwrap();
-        let r = RECT { left: 0, top: 0, right: 1200, bottom: 400 };
-        let t0 = Instant::now();
-        let px = capture(r).unwrap();
-        let text = ocr(&engine, &px, 1200, 400).unwrap();
-        println!("{} ms, OCR: {text}", t0.elapsed().as_millis());
-        assert!(!text.is_empty());
-    }
-
-    /// Trọn vòng OCR tiếng Trung + thuật ngữ + dịch trên ảnh BGRA 800x90 trong thư mục DICH_TEST_DIR.
+    /// Trọn vòng OCR + thuật ngữ + dịch trên ảnh BGRA 800x90 (sub0..2.bgra) trong DICH_TEST_DIR.
+    /// Cần models\ và onnxruntime.dll ở thư mục gốc repo: `cargo test -- --ignored --nocapture`
     #[test]
     #[ignore]
     fn zh_pipeline_smoke() {
-        unsafe { let _ = CoInitializeEx(None, COINIT_MULTITHREADED); }
         let dir = PathBuf::from(std::env::var("DICH_TEST_DIR").unwrap());
-        let engine = make_engine().expect("thiếu OCR tiếng Trung");
+        let engine = make_engine(&Path::new(env!("CARGO_MANIFEST_DIR")).join("..")).unwrap();
         let mut tr = Translator::new(&dir);
         tr.gloss_file = Path::new(env!("CARGO_MANIFEST_DIR")).join("../thuat_ngu.txt");
         for i in 0..3 {
@@ -512,6 +508,9 @@ mod tests {
             let t0 = Instant::now();
             let text = ocr(&engine, &px, 800, 90).unwrap();
             let t_ocr = t0.elapsed().as_millis();
+            let t2 = Instant::now();
+            let _ = ocr(&engine, &px, 800, 90).unwrap();
+            println!("OCR lần 2 (đã nóng): {}ms", t2.elapsed().as_millis());
             let vi = tr.translate(&text);
             let t_all = t0.elapsed().as_millis();
             let t1 = Instant::now();

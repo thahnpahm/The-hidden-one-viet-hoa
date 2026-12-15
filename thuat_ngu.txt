@@ -22,8 +22,9 @@
 无根生=Vô Căn Sinh
 
 # --- Thuật ngữ ---
+# Chỉ thêm tên riêng / chiêu thức. Từ thường mà Google đã dịch đúng (vd 炁 -> khí) thì đừng thêm:
+# thuật ngữ bị thay bằng mã giữ chỗ nên Google mất nghĩa của nó khi dịch phần còn lại của câu.
 异人=dị nhân
-炁=Khí
 金光咒=Kim Quang Chú
 雷法=Lôi Pháp
 阳五雷=Dương Ngũ Lôi
