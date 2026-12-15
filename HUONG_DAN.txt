@@ -1,0 +1,30 @@
+DICH GAME - overlay dịch màn hình Trung -> Việt
+=================================================
+
+CÀI 1 LẦN: gói OCR tiếng Trung của Windows
+  Mở PowerShell bằng "Run as administrator", dán lệnh sau rồi Enter:
+
+    Add-WindowsCapability -Online -Name "Language.OCR~~~zh-CN~0.0.1.0"
+
+DÙNG
+  1. Game để chế độ Windowed / Borderless (Fullscreen thật sẽ che khung dịch).
+  2. Chạy DichGame.exe.
+  3. F8 -> kéo chuột quanh vùng phụ đề (Esc hoặc chuột phải để huỷ).
+  4. Bản dịch hiện ngay trên vùng đó, tự đổi khi chữ đổi.
+
+PHÍM
+  F8   chọn lại vùng
+  F9   tạm dừng / tiếp tục
+  F10  thoát
+  Chuột trái kéo khung dịch đi chỗ khác, chuột phải trả về chỗ cũ.
+
+THUẬT NGỮ: thuat_ngu.txt
+  Mỗi dòng:  中文=Tiếng Việt   (sửa khi đang chơi là có hiệu lực ngay)
+
+CACHE: cache.tsv
+  Câu đã dịch được lưu lại, lần sau hiện tức thì, không cần mạng.
+  Xoá file này nếu muốn dịch lại từ đầu.
+
+MẸO
+  - Chọn vùng vừa khít phụ đề: nhanh hơn và ít đọc nhầm chữ trên nền.
+  - Khung dịch không bị app tự đọc lại, nên đặt đè lên phụ đề cũng được.

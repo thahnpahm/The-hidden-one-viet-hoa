@@ -1,0 +1,45 @@
+# Bảng thuật ngữ: mỗi dòng  chữ Trung=tiếng Việt
+# Sửa file này khi đang chơi là có hiệu lực ngay (không cần mở lại app).
+# Từ dài được khớp trước, nên "张楚岚" thắng "张楚".
+
+# --- Nhân vật (一人之下 / Nhất Nhân Chi Hạ) ---
+张楚岚=Trương Sở Lam
+冯宝宝=Phùng Bảo Bảo
+王也=Vương Dã
+诸葛青=Gia Cát Thanh
+张灵玉=Trương Linh Ngọc
+老天师=Lão Thiên Sư
+张之维=Trương Chi Duy
+徐翔=Từ Tường
+徐三=Từ Tam
+徐四=Từ Tứ
+夏禾=Hạ Hòa
+风星潼=Phong Tinh Đồng
+风正豪=Phong Chính Hào
+王蔼=Vương Ái
+吕良=Lã Lương
+陆瑾=Lục Cẩn
+无根生=Vô Căn Sinh
+
+# --- Thuật ngữ ---
+异人=dị nhân
+炁=Khí
+金光咒=Kim Quang Chú
+雷法=Lôi Pháp
+阳五雷=Dương Ngũ Lôi
+阴五雷=Âm Ngũ Lôi
+炁体源流=Khí Thể Nguyên Lưu
+八奇技=Bát Kỳ Kỹ
+拘灵遣将=Câu Linh Khiển Tướng
+风后奇门=Phong Hậu Kỳ Môn
+神机百炼=Thần Cơ Bách Luyện
+通天箓=Thông Thiên Lục
+双全手=Song Toàn Thủ
+大罗洞观=Đại La Động Quán
+六库仙贼=Lục Khố Tiên Tặc
+龙虎山=Long Hổ Sơn
+天师府=Thiên Sư Phủ
+全性=Toàn Tính
+哪都通=Na Đô Thông
+十佬=Thập Lão
+罗天大醮=La Thiên Đại Tiếu

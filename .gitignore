@@ -1,0 +1,7 @@
+rust/target/
+*.exe
+cache.tsv
+# bản Python cũ, đã thay bằng bản Rust
+dich.py
+chay.bat
+__pycache__/
