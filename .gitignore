@@ -8,3 +8,4 @@ models/
 dich.py
 chay.bat
 __pycache__/
+dist/

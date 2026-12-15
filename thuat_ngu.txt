@@ -5,6 +5,7 @@
 # --- Nhân vật (一人之下 / Nhất Nhân Chi Hạ) ---
 张楚岚=Trương Sở Lam
 冯宝宝=Phùng Bảo Bảo
+宝儿姐=chị Bảo Nhi
 王也=Vương Dã
 诸葛青=Gia Cát Thanh
 张灵玉=Trương Linh Ngọc
