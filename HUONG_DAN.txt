@@ -1,4 +1,5 @@
-DICH GAME - overlay dịch màn hình Trung -> Việt
+THE HIDDEN ONE (异人之下) - VIỆT HÓA
+Overlay dịch màn hình Trung -> Việt (DichGame.exe)
 =================================================
 
 CHUẨN BỊ 1 LẦN (nếu thư mục chưa có models\ và onnxruntime.dll)
