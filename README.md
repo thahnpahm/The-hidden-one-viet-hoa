@@ -15,16 +15,20 @@ và vẫn chạy được sau mỗi lần game cập nhật.
   ví dụ 张楚岚 → Trương Sở Lam, 罗天大醮 → La Thiên Đại Tiếu. Sửa file khi đang chơi là có hiệu lực ngay.
 - **Nhanh**: chỉ OCR khi chữ trên màn hình thay đổi. Câu đã dịch được lưu lại, lần sau hiện tức thì.
 - **Không nháy**: OCR lệch vài ký tự giữa các lần quét vẫn được coi là cùng một câu.
-- **Nhẹ**: một file exe khoảng 2 MB, dùng khoảng 30 MB RAM.
+- **Gọn**: gói tải về khoảng 26 MB, không cần cài đặt. App dùng khoảng 170 MB RAM khi đã nạp model OCR.
 
-## Yêu cầu
+## Tải về (khuyên dùng)
 
-- Windows 10 (bản 2004 trở lên) hoặc Windows 11, 64-bit.
-- Có mạng, để dịch qua Google Translate.
-- Python 3, chỉ để chạy script tải model một lần.
-- Rust (`cargo`) để build từ mã nguồn.
+1. Vào mục [**Releases**](https://github.com/thahnpahm/The-hidden-one-viet-hoa/releases/latest) và tải file
+   `TheHiddenOne-VietHoa-v….zip`.
+2. Giải nén ra một thư mục bất kỳ (**không** đặt vào thư mục game).
+3. Chạy `DichGame.exe`. Gói đã có sẵn model OCR và `onnxruntime.dll`, không cần cài thêm gì.
 
-## Cài đặt
+Yêu cầu: Windows 10 (bản 2004 trở lên) hoặc Windows 11, 64-bit, có mạng để dịch.
+
+## Build từ mã nguồn
+
+Cần thêm Python 3 (chỉ để chạy script tải model một lần) và Rust (`cargo`).
 
 ```powershell
 git clone https://github.com/thahnpahm/The-hidden-one-viet-hoa.git
@@ -81,7 +85,8 @@ Hướng dẫn ngắn dạng văn bản: [HUONG_DAN.txt](HUONG_DAN.txt).
 - **Khung dịch đặt đè lên phụ đề cũng được**: khung được ẩn khỏi ảnh chụp màn hình, nên app không tự đọc lại nó.
 - **Nhấn F8 không có tác dụng**: nếu game chạy bằng quyền admin, hãy chạy `DichGame.exe` bằng *Run as administrator*.
 - **Khung báo `[lỗi dịch…]`**: mất mạng, hoặc Google tạm chặn vì gửi quá nhiều yêu cầu. Đợi một lúc là được.
-- **Khung báo thiếu `onnxruntime.dll` / `models`**: chạy lại `chuan_bi.ps1`.
+- **Khung báo thiếu `onnxruntime.dll` / `models`**: giải nén lại đủ cả gói zip (giữ nguyên thư mục `models\`
+  cạnh `DichGame.exe`). Nếu build từ mã nguồn thì chạy lại `chuan_bi.ps1`.
 - **Muốn dịch lại từ đầu**: xóa `cache.tsv`.
 
 ## Cách hoạt động
