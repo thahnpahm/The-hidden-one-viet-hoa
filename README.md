@@ -10,8 +10,8 @@ và vẫn chạy được sau mỗi lần game cập nhật.
 ## Tính năng
 
 - **Tự động dịch toàn màn hình ngay khi mở app + phím `F7` chống lag combat**: mặc định quét toàn bộ màn hình chứa game mà không cần kéo chuột chọn vùng. Khi vào đánh boss/PvP, nhấn **`F7`** để tắt nhanh chế độ toàn màn hình (chuyển về vùng phụ đề đã chọn hoặc tạm nghỉ cho nhẹ máy), nhấn lại **`F7`** để bật toàn màn hình xem menu/chiêu thức. Hỗ trợ thêm chế độ **Theo cửa sổ game đang mở** trong menu khay hệ thống.
-- **Giao diện overlay mượt, chuẩn tiếng Việt**: dùng cửa sổ phân lớp 32-bit alpha (`UpdateLayeredWindow`) với thẻ bo góc khử răng cưa, viền mảnh, đổ bóng mềm và **nhúng sẵn phông chữ `Be Vietnam Pro`** tối ưu dấu tiếng Việt (hỗ trợ đặt thêm `font.ttf` tùy ý cạnh `DichGame.exe`).
-- **Tùy chỉnh trực tiếp qua Khay hệ thống (System Tray)**: chuột phải biểu tượng ở góc dưới phải màn hình để đổi chế độ quét, giao diện (*Thủy mặc Kim* / *Tối tối giản* / *Đen đặc*), độ mờ (72% / 88% / 97%), phông chữ, cỡ chữ, nguồn dịch, mở bảng thuật ngữ hoặc xóa cache.
+- **Giao diện overlay phẳng, màu đục rõ nét, chuẩn tiếng Việt**: thẻ màu đục phẳng (không gradient, không đổ bóng mờ), viền sắc nét và **nhúng sẵn phông chữ `Be Vietnam Pro`** tối ưu dấu tiếng Việt (hỗ trợ đặt thêm `font.ttf` tùy ý cạnh `DichGame.exe`).
+- **Tùy chỉnh trực tiếp qua Khay hệ thống (System Tray)**: chuột phải biểu tượng ở góc dưới phải màn hình để đổi chế độ quét, giao diện (*Thủy mặc Kim* / *Tối tối giản* / *Đen đặc*), độ mờ (100% đục / 90% / 78%), phông chữ, cỡ chữ, nguồn dịch, mở bảng thuật ngữ hoặc xóa cache.
 - **Tự nhớ cấu hình (`cau_hinh.ini`)**: vùng quét và thiết lập giao diện được lưu lại tự động cho lần mở sau.
 - **Dịch đè thông minh & không tràn**: tự co cỡ chữ cho vừa chữ gốc, nút ngắn giữ khung gọn gàng không đè nút bên cạnh, tự kẹp trong màn hình và tránh chồng đè giữa các dòng menu.
 - **Bấm xuyên qua**: khung dịch không chặn chuột, bạn vẫn bấm vào game bình thường.
@@ -78,7 +78,7 @@ Hướng dẫn ngắn dạng văn bản: [HUONG_DAN.txt](HUONG_DAN.txt).
 | `rust/src/glossary.rs` | Bảng thuật ngữ 2 tầng (`==` / `=`), bảo vệ mã `ZXnX`, hậu xử lý tiếng Việt |
 | `rust/src/translate.rs` | Cache `cache.tsv`, bộ dịch 3 tầng Google POST + `clients5` + MyMemory |
 | `rust/src/ocr.rs` | Chụp màn hình `BitBlt`, FNV-1a hash, PaddleOCR PP-OCRv5, gom dòng/cụm |
-| `rust/src/render.rs` | Font nhúng `Be Vietnam Pro`, bộ kết xuất 32-bit alpha bo góc SDF + đổ bóng |
+| `rust/src/render.rs` | Font nhúng `Be Vietnam Pro`, bộ kết xuất thẻ màu đục phẳng 32-bit (`UpdateLayeredWindow`) |
 | `rust/src/tray.rs` | Biểu tượng & menu chuột phải ở khay hệ thống |
 | `rust/assets/` | Font `BeVietnamPro-SemiBold.ttf` (giấy phép OFL trong `licenses/`) |
 | `thuat_ngu.txt` | Bảng thuật ngữ nhân vật, chiêu thức và giao diện *The Hidden One* |

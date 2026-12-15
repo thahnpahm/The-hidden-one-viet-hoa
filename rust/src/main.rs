@@ -24,7 +24,13 @@ use windows::{
     Win32::{
         Foundation::*,
         Graphics::Gdi::*,
-        System::{LibraryLoader::GetModuleHandleW, Threading::CreateMutexW},
+        System::{
+            LibraryLoader::GetModuleHandleW,
+            Threading::{
+                CreateMutexW, GetCurrentProcess, GetCurrentThread, SetPriorityClass,
+                SetThreadPriority, BELOW_NORMAL_PRIORITY_CLASS, THREAD_PRIORITY_BELOW_NORMAL,
+            },
+        },
         UI::{HiDpi::*, Input::KeyboardAndMouse::*, WindowsAndMessaging::*},
     },
 };
@@ -34,8 +40,8 @@ use config::{
     TranslateEngine,
 };
 use ocr::{
-    capture_into, foreground_client_rect, foreground_monitor_rect, hash_frame_strided, is_cjk,
-    lev, make_engine, ocr_with_opts, OcrOpts,
+    foreground_client_rect, foreground_monitor_rect, hash_frame_strided, is_cjk, lev, make_engine,
+    ocr_with_cache, LineRecCache, OcrOpts, ScreenCapturer,
 };
 use render::{paint_overlay, register_fonts, Item, ItemKind, STATUS_PX};
 use translate::Translator;
@@ -47,10 +53,11 @@ use tray::{
     ID_SELECT, ID_THEME_DARK_MIN, ID_THEME_INK_GOLD, ID_THEME_SOLID_DARK, ID_TOGGLE_FS, WM_TRAY,
 };
 
-const POLL_REGION: Duration = Duration::from_millis(120);
-const POLL_FULL: Duration = Duration::from_millis(180);
-const FORCE_REGION: Duration = Duration::from_millis(500);
-const FORCE_FULL: Duration = Duration::from_millis(900);
+const POLL_REGION: Duration = Duration::from_millis(140);
+const POLL_FULL_IDLE: Duration = Duration::from_millis(380);
+const POLL_FULL_COMBAT: Duration = Duration::from_millis(650);
+const FORCE_REGION: Duration = Duration::from_millis(550);
+const FORCE_FULL_COMBAT: Duration = Duration::from_millis(1800);
 const TOAST_TTL: Duration = Duration::from_secs(4);
 const RETRY: Duration = Duration::from_secs(5);
 const WM_ITEMS: u32 = WM_APP + 1;
@@ -146,9 +153,15 @@ fn default_status_rect() -> RECT {
     }
 }
 
+/// Hạ mức ưu tiên tiến trình để game luôn được Windows ưu tiên CPU (kết hợp ORT giới hạn 2 luồng không spin-wait).
+unsafe fn configure_low_impact_scheduling() {
+    let _ = SetPriorityClass(GetCurrentProcess(), BELOW_NORMAL_PRIORITY_CLASS);
+}
+
 fn main() -> Result<()> {
     unsafe {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+        configure_low_impact_scheduling();
 
         // Chống mở 2 bản song song gây đụng phím tắt & file cache.
         let _instance_mutex = CreateMutexW(None, false, w!("Local\\TheHiddenOneVietHoa_SingleInstance"))?;
@@ -170,10 +183,12 @@ fn main() -> Result<()> {
         *CONFIG.lock().unwrap() = Some(cfg);
 
         let inst: HINSTANCE = GetModuleHandleW(None)?.into();
+        let app_icon = LoadIconW(Some(inst), windows::core::PCWSTR(1 as *const u16)).unwrap_or_default();
         RegisterClassW(&WNDCLASSW {
             lpfnWndProc: Some(overlay_proc),
             hInstance: inst,
             lpszClassName: w!("DichOverlay"),
+            hIcon: app_icon,
             hCursor: LoadCursorW(None, IDC_ARROW)?,
             ..Default::default()
         });
@@ -348,15 +363,15 @@ unsafe fn handle_tray_command(h: HWND, cmd: u32) {
             repaint = true;
         }
         ID_OPACITY_72 => {
-            update_config(|c| c.opacity = 185);
+            update_config(|c| c.opacity = 200);
             repaint = true;
         }
         ID_OPACITY_88 => {
-            update_config(|c| c.opacity = 225);
+            update_config(|c| c.opacity = 230);
             repaint = true;
         }
         ID_OPACITY_97 => {
-            update_config(|c| c.opacity = 248);
+            update_config(|c| c.opacity = 255);
             repaint = true;
         }
         ID_FONT_BVP => {
@@ -655,9 +670,24 @@ extern "system" fn select_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
 
 // ---------------- luồng chụp + OCR + dịch ----------------
 
+fn same_items_rendered(a: &[Item], b: &[Item]) -> bool {
+    a.len() == b.len()
+        && a.iter().zip(b).all(|(x, y)| {
+            x.kind == y.kind
+                && x.text == y.text
+                && (x.rect.left - y.rect.left).abs() <= 4
+                && (x.rect.top - y.rect.top).abs() <= 4
+                && (x.rect.right - y.rect.right).abs() <= 4
+                && (x.rect.bottom - y.rect.bottom).abs() <= 4
+        })
+}
+
 fn worker() {
+    unsafe {
+        let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+    }
     let dir = exe_dir();
-    let engine = match make_engine(&dir) {
+    let mut engine = match make_engine(&dir) {
         Ok(e) => e,
         Err(e) => {
             set_status(&format!("Không khởi động được OCR: {e}"), ItemKind::StatusError);
@@ -665,26 +695,41 @@ fn worker() {
         }
     };
     let mut tr = Translator::new(&dir, current_config().engine);
-    let mut px_buf = Vec::new();
+    let mut capturer = ScreenCapturer::new();
+    let mut line_cache = LineRecCache::new();
     let (mut prev, mut last_ocr, mut last_at, mut gen) = (0u64, 0u64, Instant::now(), u64::MAX);
     let (mut last_text, mut last_pos, mut retry_at) =
         (String::new(), String::new(), None::<Instant>);
+    let mut last_rendered: Vec<Item> = Vec::new();
     let mut empty_streak: u8 = 0;
+    let mut motion_streak: u32 = 0;
 
     loop {
         let cfg = current_config();
         let is_full = matches!(cfg.mode, CaptureMode::FullScreen | CaptureMode::ActiveWindow);
-        thread::sleep(if is_full { POLL_FULL } else { POLL_REGION });
+        let sleep_dur = if !is_full {
+            POLL_REGION
+        } else if motion_streak >= 1 {
+            POLL_FULL_COMBAT
+        } else {
+            POLL_FULL_IDLE
+        };
+        thread::sleep(sleep_dur);
 
         if CLEAR_CACHE_REQ.swap(false, Relaxed) {
             tr.clear_cache();
+            line_cache.clear();
         }
         let cfg = current_config();
         tr.engine = cfg.engine;
 
         let g = GEN.load(Relaxed);
         if g != gen || tr.reload_glossary() {
-            (gen, last_ocr, retry_at, empty_streak) = (g, 0, None, 0);
+            if g != gen {
+                line_cache.clear();
+                last_rendered.clear();
+            }
+            (gen, last_ocr, retry_at, empty_streak, motion_streak) = (g, 0, None, 0, 0);
             last_text.clear();
             last_pos.clear();
         }
@@ -699,6 +744,7 @@ fn worker() {
                 .unwrap()
                 .is_some_and(|at| at.elapsed() >= TOAST_TTL);
             if expired {
+                last_rendered.clear();
                 set_items(vec![]);
             }
         }
@@ -713,15 +759,19 @@ fn worker() {
             CaptureMode::Region => (cfg.region, false),
         };
         let Some(r) = target_rect else { continue };
-        if capture_into(r, &mut px_buf).is_err() {
-            continue;
-        }
+        let Ok(px) = capturer.capture(r) else { continue };
 
         let stride = if is_full_mode { 8 } else { 1 };
-        let hsh = hash_frame_strided(&px_buf, stride);
+        let hsh = hash_frame_strided(px, stride);
         let stable = hsh == prev;
         prev = hsh;
-        let force_after = if is_full_mode { FORCE_FULL } else { FORCE_REGION };
+        if stable {
+            motion_streak = 0;
+        } else {
+            motion_streak = motion_streak.saturating_add(1);
+        }
+
+        let force_after = if is_full_mode { FORCE_FULL_COMBAT } else { FORCE_REGION };
         let retry = retry_at.is_some_and(|t| Instant::now() >= t);
         if (hsh == last_ocr && !retry) || !(stable || last_at.elapsed() >= force_after) {
             continue;
@@ -729,10 +779,18 @@ fn worker() {
         (last_ocr, last_at, retry_at) = (hsh, Instant::now(), None);
 
         let opts = if is_full_mode { OcrOpts::fullscreen() } else { OcrOpts::region() };
-        let paras = match ocr_with_opts(&engine, &px_buf, r.right - r.left, r.bottom - r.top, opts) {
+        let paras = match ocr_with_cache(
+            &mut engine,
+            px,
+            r.right - r.left,
+            r.bottom - r.top,
+            opts,
+            &mut line_cache,
+        ) {
             Ok(p) => p,
             Err(e) => {
                 retry_at = Some(Instant::now() + RETRY);
+                last_rendered.clear();
                 set_status(&format!("Lỗi OCR: {e}"), ItemKind::StatusError);
                 continue;
             }
@@ -775,7 +833,10 @@ fn worker() {
         if paras.is_empty() {
             last_text.clear();
             last_pos.clear();
-            set_items(vec![]);
+            if !last_rendered.is_empty() {
+                last_rendered.clear();
+                set_items(vec![]);
+            }
             continue;
         }
 
@@ -790,23 +851,25 @@ fn worker() {
             retry_at = Some(Instant::now() + RETRY);
         }
 
-        set_items(
-            paras
-                .iter()
-                .zip(vi)
-                .map(|(p, v)| Item {
-                    rect: RECT {
-                        left: r.left + p.l as i32,
-                        top: r.top + p.t as i32,
-                        right: r.left + p.r.ceil() as i32,
-                        bottom: r.top + p.b.ceil() as i32,
-                    },
-                    line_h: p.h as i32,
-                    text: v,
-                    kind: ItemKind::Translation,
-                })
-                .collect(),
-        );
+        let new_items: Vec<Item> = paras
+            .iter()
+            .zip(vi)
+            .map(|(p, v)| Item {
+                rect: RECT {
+                    left: r.left + p.l as i32,
+                    top: r.top + p.t as i32,
+                    right: r.left + p.r.ceil() as i32,
+                    bottom: r.top + p.b.ceil() as i32,
+                },
+                line_h: p.h as i32,
+                text: v,
+                kind: ItemKind::Translation,
+            })
+            .collect();
+        if !same_items_rendered(&last_rendered, &new_items) {
+            last_rendered = new_items.clone();
+            set_items(new_items);
+        }
     }
 }
 
@@ -816,16 +879,26 @@ mod tests {
     use crate::glossary::{
         lookup_exact, needs_translation, parse_glossary, postprocess_vi, protect, restore, token,
     };
-    use crate::ocr::{bgra_to_rgb_scaled, clean, join_lines, join_paras, Para};
+    use crate::ocr::{
+        clean, crop_bgra_to_rgb, ctc_decode_slice, hash_bgra_crop, join_lines, join_paras,
+        scaled_dims, Para,
+    };
     use crate::render::{compose_cards, compose_texts, fit, make_font, resolve_overlaps, Laid, MIN_PX};
     use crate::translate::{
         build_http_agent, chunks, google_clients5_post, load_cache, mymemory_translate,
         sanitize_tsv, split_translate, BATCH_CHARS,
     };
-    use paddleocr_rs_onnx::OcrBlock;
     use std::fs;
 
-    fn group(blocks: Vec<OcrBlock>) -> Vec<Para> {
+    struct TestBlk {
+        text: String,
+        x: f32,
+        y: f32,
+        width: f32,
+        height: f32,
+    }
+
+    fn group(blocks: Vec<TestBlk>) -> Vec<Para> {
         join_paras(join_lines(
             blocks
                 .into_iter()
@@ -909,8 +982,8 @@ mod tests {
         assert!(t.contains(&"连击次") && t.contains(&"9"));
     }
 
-    fn blk(text: &str, x: f32, y: f32, width: f32, height: f32) -> OcrBlock {
-        OcrBlock { text: text.into(), confidence: 0.9, x, y, width, height }
+    fn blk(text: &str, x: f32, y: f32, width: f32, height: f32) -> TestBlk {
+        TestBlk { text: text.into(), x, y, width, height }
     }
 
     #[test]
@@ -942,23 +1015,59 @@ mod tests {
         let r = parsed.region.unwrap();
         assert_eq!((r.left, r.top, r.right, r.bottom), (100, 800, 1800, 1020));
 
-        // Kiểm thử thu nhỏ ảnh toàn màn hình & băm strided
-        let big = vec![0u8; 1920 * 1080 * 4];
-        let (rgb_big, sw, sh, sc) = bgra_to_rgb_scaled(&big, 1920, 1080, 1440);
-        assert_eq!((sw, sh), (1440, 810));
-        assert!((sc - 0.75).abs() < 0.01);
-        assert_eq!(rgb_big.len(), 1440 * 810 * 3);
+        // Kiểm thử thu nhỏ kích thước ảnh toàn màn hình & băm strided
+        let (sw, sh, sc) = scaled_dims(1920, 1080, 640);
+        assert_eq!((sw, sh), (640, 360));
+        assert!((sc - 1.0 / 3.0).abs() < 0.01);
 
-        let small = vec![0u8; 800 * 90 * 4];
-        let (_, sw2, sh2, sc2) = bgra_to_rgb_scaled(&small, 800, 90, 1440);
+        let (sw2, sh2, sc2) = scaled_dims(800, 90, 960);
         assert_eq!((sw2, sh2), (800, 90));
         assert_eq!(sc2, 1.0);
+
+        // Kiểm thử giải mã CTC trực tiếp không sao chép
+        let keys = vec!["张".into(), "楚".into(), "岚".into()];
+        let probs = vec![
+            0.1, 0.9, 0.0, 0.0, // t=0 -> 张 (idx 1)
+            0.1, 0.85, 0.0, 0.0, // t=1 -> lặp idx 1 (gộp)
+            0.95, 0.0, 0.0, 0.0, // t=2 -> blank (idx 0)
+            0.05, 0.0, 0.8, 0.0, // t=3 -> 楚 (idx 2)
+            0.05, 0.0, 0.0, 0.9, // t=4 -> 岚 (idx 3)
+        ];
+        let (decoded, dscore) = ctc_decode_slice(&probs, 5, 4, &keys);
+        assert_eq!(decoded, "张楚岚");
+        assert!((dscore - (0.9 + 0.8 + 0.9) / 3.0).abs() < 0.001);
 
         let mut f1 = vec![0u8; 64 * 4];
         let h1 = hash_frame_strided(&f1, 8);
         f1[0] = 255;
         let h2 = hash_frame_strided(&f1, 8);
         assert_ne!(h1, h2);
+
+        // Kiểm thử crop BGRA -> RGB & hash crop
+        let mut frame = vec![0u8; 10 * 10 * 4];
+        // Pixel (2, 3) = BGRA(10, 20, 30, 255) -> RGB(30, 20, 10)
+        let idx = (3 * 10 + 2) * 4;
+        frame[idx] = 10;
+        frame[idx + 1] = 20;
+        frame[idx + 2] = 30;
+        frame[idx + 3] = 255;
+        let (crop_rgb, cw, ch) = crop_bgra_to_rgb(&frame, 10, 10, 1, 2, 4, 5);
+        assert_eq!((cw, ch), (3, 3));
+        // Pixel (2, 3) nằm ở vị trí (1, 1) trong crop
+        assert_eq!(&crop_rgb[(1 * 3 + 1) * 3..(1 * 3 + 1) * 3 + 3], &[30, 20, 10]);
+        let ch1 = hash_bgra_crop(&frame, 10, 10, 1, 2, 4, 5);
+        frame[idx + 2] = 99;
+        let ch2 = hash_bgra_crop(&frame, 10, 10, 1, 2, 4, 5);
+        assert_ne!(ch1, ch2);
+
+        // Kiểm thử LineRecCache hit/miss và giới hạn kích thước
+        let mut lc = LineRecCache::new();
+        lc.insert(10, 20, 100, 48, 0x1234, "张楚岚".into(), 0.95);
+        assert_eq!(lc.get(10, 20, 100, 48, 0x1234).map(|x| x.0.as_str()), Some("张楚岚"));
+        for i in 0..260 {
+            lc.insert(i, 0, i + 20, 20, i as u64, "x".into(), 0.9);
+        }
+        assert!(lc.len() <= 256);
 
         let mon = RECT { left: 0, top: 0, right: 1920, bottom: 1080 };
         assert!(!is_region_valid_in(RECT { left: 2500, top: 100, right: 2900, bottom: 300 }, mon));
@@ -1150,6 +1259,49 @@ mod tests {
         assert!(mm.to_lowercase().contains("zx0x"));
 
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    /// Đo thực tế tốc độ chụp zero-copy + OCR toàn màn hình (lần đầu vs lần sau có LineRecCache).
+    #[test]
+    #[ignore]
+    fn bench_fullscreen_ocr() {
+        unsafe {
+            let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+            configure_low_impact_scheduling();
+        }
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+        let mut engine = make_engine(&dir).unwrap();
+        let mut cap = ScreenCapturer::new();
+        let r = foreground_monitor_rect(HWND::default(), HWND::default());
+        let (w, h) = (r.right - r.left, r.bottom - r.top);
+
+        // Làm ấm DIBSection 1 lần
+        let _ = cap.capture(r).unwrap();
+
+        let t_cap = Instant::now();
+        let px = cap.capture(r).unwrap();
+        let cap_us = t_cap.elapsed().as_micros();
+
+        let t_hash = Instant::now();
+        let _ = hash_frame_strided(px, 8);
+        let hash_us = t_hash.elapsed().as_micros();
+
+        let mut cache = LineRecCache::new();
+        let t_cold = Instant::now();
+        let p_cold = ocr_with_cache(&mut engine, px, w, h, OcrOpts::fullscreen(), &mut cache).unwrap();
+        let cold_ms = t_cold.elapsed().as_millis();
+
+        let t_warm = Instant::now();
+        let p_warm = ocr_with_cache(&mut engine, px, w, h, OcrOpts::fullscreen(), &mut cache).unwrap();
+        let warm_ms = t_warm.elapsed().as_millis();
+
+        println!(
+            "Screen {}x{}: capture={}us, hash8={}us, cold_ocr={}ms ({} paras, {} cached lines), warm_ocr={}ms ({} paras)",
+            w, h, cap_us, hash_us, cold_ms, p_cold.len(), cache.len(), warm_ms, p_warm.len()
+        );
+        for p in p_warm.iter().take(5) {
+            println!("  sample: {}", p.text);
+        }
     }
 
     /// Xuất 4 ảnh PNG xem trước giao diện (phụ đề, menu nút ngắn, mô tả chiêu dài, trạng thái) để kiểm tra mắt thường.

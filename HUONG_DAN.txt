@@ -26,7 +26,7 @@ PHÍM TẮT
 KHAY HỆ THỐNG (chuột phải biểu tượng chữ V gần đồng hồ Windows)
   - Chế độ quét: Toàn màn hình (Mặc định) / Theo cửa sổ game đang mở / Vùng tự chọn (F8)
   - Giao diện: Thủy mặc Kim (mặc định) / Tối tối giản / Đen đặc
-  - Độ mờ nền: 72% / 88% / 97%
+  - Độ mờ nền: 100% (màu đục phẳng - mặc định) / 90% / 78%
   - Phông chữ (nhúng sẵn Be Vietnam Pro, hoặc đặt font.ttf cạnh DichGame.exe) & cỡ chữ
   - Nguồn dịch: Tự động (Google gtx -> Google clients5 -> MyMemory) / Chỉ Google / Chỉ MyMemory
   - Mở nhanh thuat_ngu.txt hoặc xóa cache.tsv

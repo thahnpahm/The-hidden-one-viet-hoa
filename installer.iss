@@ -30,6 +30,7 @@ SolidCompression=yes
 WizardStyle=modern
 UninstallDisplayName={#AppName}
 UninstallDisplayIcon={app}\DichGame.exe
+SetupIconFile=rust\assets\app.ico
 ; cài đè hoặc gỡ cài khi app đang chạy -> tự đóng app
 CloseApplications=yes
 RestartApplications=no

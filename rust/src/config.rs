@@ -153,7 +153,7 @@ impl Default for Config {
             preferred_auto_mode: CaptureMode::FullScreen,
             region: None,
             theme: Theme::InkGold,
-            opacity: 225,
+            opacity: 255,
             font: FontChoice::BeVietnamPro,
             font_scale: 1.0,
             engine: TranslateEngine::Auto,

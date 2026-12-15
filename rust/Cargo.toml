@@ -1,6 +1,6 @@
 [package]
 name = "dichgame"
-version = "1.3.0"
+version = "1.3.1"
 edition = "2021"
 
 [dependencies]
@@ -8,8 +8,6 @@ ureq = { version = "3", default-features = false, features = ["gzip", "rustls-no
 serde_json = "1"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 webpki-root-certs = "1"
-paddleocr_rs_onnx = "0.2.8"
-image = { version = "0.25", default-features = false }
 # nạp onnxruntime.dll lúc chạy (toolchain GNU không dùng được binary tải sẵn cho MSVC)
 ort = { version = "=2.0.0-rc.15", features = ["load-dynamic"] }
 

@@ -30,7 +30,7 @@ pub const MIN_PX: i32 = 14;
 pub const MAX_PX: i32 = 44;
 pub const PAD_X: i32 = 11;
 pub const PAD_Y: i32 = 6;
-const SHADOW_MARGIN: i32 = 4;
+const SHADOW_MARGIN: i32 = 1;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ItemKind {
@@ -68,35 +68,35 @@ fn palette(theme: Theme, kind: ItemKind) -> Palette {
     match kind {
         ItemKind::Translation => match theme {
             Theme::InkGold => Palette {
-                bg: (14, 16, 22),
-                border: (212, 175, 106, 150),
-                fg: (247, 244, 236),
+                bg: (22, 24, 31),
+                border: (200, 164, 93, 255),
+                fg: (245, 242, 235),
             },
             Theme::DarkMinimal => Palette {
-                bg: (20, 22, 26),
-                border: (255, 255, 255, 65),
+                bg: (24, 26, 31),
+                border: (69, 74, 86, 255),
                 fg: (255, 255, 255),
             },
             Theme::SolidDark => Palette {
-                bg: (12, 13, 17),
-                border: (130, 140, 160, 110),
-                fg: (250, 250, 252),
+                bg: (16, 17, 21),
+                border: (46, 50, 60, 255),
+                fg: (255, 255, 255),
             },
         },
         ItemKind::StatusInfo => Palette {
-            bg: (16, 22, 32),
-            border: (110, 180, 245, 190),
-            fg: (235, 245, 255),
+            bg: (18, 26, 38),
+            border: (96, 165, 235, 255),
+            fg: (240, 247, 255),
         },
         ItemKind::StatusPaused => Palette {
-            bg: (28, 22, 14),
-            border: (235, 185, 90, 210),
-            fg: (255, 244, 214),
+            bg: (32, 24, 15),
+            border: (224, 174, 82, 255),
+            fg: (255, 246, 224),
         },
         ItemKind::StatusError => Palette {
-            bg: (38, 16, 18),
-            border: (240, 105, 105, 220),
-            fg: (255, 228, 228),
+            bg: (42, 17, 19),
+            border: (230, 96, 96, 255),
+            fg: (255, 235, 235),
         },
     }
 }
@@ -438,7 +438,7 @@ pub fn compose_cards(
     };
     for l in laid {
         let pal = palette(cfg.theme, l.kind);
-        let radius = if l.kind == ItemKind::Translation { 7.0f32 } else { 9.0f32 };
+        let radius = 6.0f32;
         let x0 = (l.boxr.left - origin_x) as f32;
         let y0 = (l.boxr.top - origin_y) as f32;
         let x1 = (l.boxr.right - origin_x) as f32;
@@ -448,26 +448,49 @@ pub fn compose_cards(
         let hx = (x1 - x0) * 0.5;
         let hy = (y1 - y0) * 0.5;
 
-        let py_min = ((y0 - 4.0).floor() as i32).max(0);
-        let py_max = ((y1 + 5.0).ceil() as i32).min(ch);
-        let px_min = ((x0 - 4.0).floor() as i32).max(0);
-        let px_max = ((x1 + 4.0).ceil() as i32).min(cw);
+        let py_min = ((y0 - 1.0).floor() as i32).max(0);
+        let py_max = ((y1 + 1.0).ceil() as i32).min(ch);
+        let px_min = ((x0 - 1.0).floor() as i32).max(0);
+        let px_max = ((x1 + 1.0).ceil() as i32).min(cw);
 
         let a_bg = bg_alpha as f32 / 255.0;
         let a_bd = pal.border.3 as f32 / 255.0;
 
+        // Vùng lõi phẳng bên trong thẻ (cách góc bo và thanh nhấn) không cần tính SDF hay sqrt.
+        let inset = radius + 1.5;
+        let left_inset = if l.kind != ItemKind::Translation { inset.max(5.0) } else { inset };
+        let ix0 = ((x0 + left_inset).ceil() as i32).max(px_min);
+        let ix1 = ((x1 - inset).floor() as i32).min(px_max);
+        let iy0 = ((y0 + inset).ceil() as i32).max(py_min);
+        let iy1 = ((y1 - inset).floor() as i32).min(py_max);
+        let flat_a = (a_bg * 255.0).round().clamp(0.0, 255.0) as u8;
+        let flat_bgra = [
+            ((pal.bg.2 as f32 * a_bg).round() as u8).min(flat_a),
+            ((pal.bg.1 as f32 * a_bg).round() as u8).min(flat_a),
+            ((pal.bg.0 as f32 * a_bg).round() as u8).min(flat_a),
+            flat_a,
+        ];
+        let (fr_bg, fg_bg, fb_bg) = (
+            pal.bg.0 as f32 / 255.0,
+            pal.bg.1 as f32 / 255.0,
+            pal.bg.2 as f32 / 255.0,
+        );
+
         for py in py_min..py_max {
+            let in_flat_y = py >= iy0 && py < iy1;
             for px in px_min..px_max {
+                if in_flat_y && px >= ix0 && px < ix1 {
+                    let idx = ((py as usize) * (cw as usize) + (px as usize)) * 4;
+                    if canvas[idx + 3] == 0 {
+                        canvas[idx..idx + 4].copy_from_slice(&flat_bgra);
+                    } else {
+                        blend_over(canvas, cw, px, py, fr_bg, fg_bg, fb_bg, a_bg);
+                    }
+                    continue;
+                }
+
                 let fx = px as f32 + 0.5;
                 let fy = py as f32 + 0.5;
-
-                // Bóng đổ mềm dịch xuống 1.5px
-                let sd_sh = sd_rounded_box(fx - cx, fy - (cy + 1.5), hx, hy, radius);
-                if sd_sh > 0.0 && sd_sh < 3.6 {
-                    let t = 1.0 - (sd_sh / 3.6);
-                    let sa = t * t * 0.38;
-                    blend_over(canvas, cw, px, py, 0.0, 0.0, 0.0, sa);
-                }
 
                 let sd = sd_rounded_box(fx - cx, fy - cy, hx, hy, radius);
                 let fill_cov = (0.5 - sd).clamp(0.0, 1.0);
@@ -482,9 +505,9 @@ pub fn compose_cards(
                 // Thanh nhấn dọc bên trái cho thẻ trạng thái (info/paused/error)
                 let is_accent = l.kind != ItemKind::Translation && (fx - x0) < 4.2 && sd < -0.2;
 
-                let mut r = pal.bg.0 as f32 / 255.0;
-                let mut g = pal.bg.1 as f32 / 255.0;
-                let mut b = pal.bg.2 as f32 / 255.0;
+                let mut r = fr_bg;
+                let mut g = fg_bg;
+                let mut b = fb_bg;
                 let mut a = a_bg * fill_cov;
 
                 if is_accent {
@@ -620,25 +643,7 @@ pub unsafe fn compose_texts(
         let ly0 = (t.top - 1).max(0);
         let ly1 = (t.bottom + 2).min(bh);
 
-        // Bóng chữ nhẹ lệch (+1, +1)
-        for ly in ly0..ly1 {
-            let cy = by0 + ly + 1;
-            if cy < 0 || cy >= ch {
-                continue;
-            }
-            for lx in lx0..lx1 {
-                let cx = bx0 + lx + 1;
-                if cx < 0 || cx >= cw {
-                    continue;
-                }
-                let sidx = ((ly as usize) * s_stride + (lx as usize)) * 4;
-                let cov = sbuf[sidx + 1] as f32 / 255.0;
-                if cov > 0.01 {
-                    blend_over(canvas, cw, cx, cy, 0.0, 0.0, 0.0, cov * 0.72);
-                }
-            }
-        }
-        // Chữ chính sắc nét
+        // Chữ chính sắc nét (màu phẳng, không đổ bóng)
         for ly in ly0..ly1 {
             let cy = by0 + ly;
             if cy < 0 || cy >= ch {

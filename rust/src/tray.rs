@@ -3,8 +3,9 @@
 use std::{mem::size_of, path::Path};
 
 use windows::Win32::{
-    Foundation::{HWND, LPARAM, POINT, WPARAM},
+    Foundation::{HINSTANCE, HWND, LPARAM, POINT, WPARAM},
     Graphics::Gdi::{CreateBitmap, DeleteObject},
+    System::LibraryLoader::GetModuleHandleW,
     UI::{
         Shell::{
             ShellExecuteW, Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE,
@@ -12,9 +13,9 @@ use windows::Win32::{
         },
         WindowsAndMessaging::{
             AppendMenuW, CreateIconIndirect, CreatePopupMenu, DestroyIcon, DestroyMenu,
-            GetCursorPos, PostMessageW, SetForegroundWindow, TrackPopupMenu, HICON, ICONINFO,
-            MF_CHECKED, MF_POPUP, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, SW_SHOWNORMAL,
-            TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RIGHTBUTTON, WM_NULL,
+            GetCursorPos, LoadImageW, PostMessageW, SetForegroundWindow, TrackPopupMenu, HICON,
+            ICONINFO, IMAGE_ICON, LR_DEFAULTCOLOR, MF_CHECKED, MF_POPUP, MF_SEPARATOR, MF_STRING,
+            MF_UNCHECKED, SW_SHOWNORMAL, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RIGHTBUTTON, WM_NULL,
         },
     },
 };
@@ -63,7 +64,7 @@ pub struct TrayIcon {
 
 impl TrayIcon {
     pub unsafe fn new(hwnd: HWND) -> Self {
-        let hicon = create_brand_icon();
+        let hicon = load_embedded_icon().unwrap_or_else(|| create_brand_icon());
         let mut nid = make_nid(hwnd, hicon);
         let added = Shell_NotifyIconW(NIM_ADD, &mut nid).as_bool();
         Self { hwnd, hicon, added }
@@ -99,7 +100,21 @@ unsafe fn make_nid(hwnd: HWND, hicon: HICON) -> NOTIFYICONDATAW {
     }
 }
 
-/// Tạo biểu tượng khay hệ thống 32×32 ARGB: ô tối bo góc viền vàng kim kèm chữ V sắc nét.
+unsafe fn load_embedded_icon() -> Option<HICON> {
+    let inst: HINSTANCE = GetModuleHandleW(None).ok()?.into();
+    let h = LoadImageW(
+        Some(inst),
+        windows::core::PCWSTR(1 as *const u16),
+        IMAGE_ICON,
+        32,
+        32,
+        LR_DEFAULTCOLOR,
+    )
+    .ok()?;
+    if h.is_invalid() { None } else { Some(HICON(h.0)) }
+}
+
+/// Dự phòng tạo biểu tượng khay hệ thống 32×32 ARGB khi chạy binary test không có resource.
 unsafe fn create_brand_icon() -> HICON {
     const S: i32 = 32;
     let mut bgra = vec![0u8; (S * S * 4) as usize];
@@ -196,9 +211,9 @@ pub unsafe fn show_context_menu(hwnd: HWND, paused: bool, cfg: &Config) {
         add_sub(menu, sub_theme, "Giao diện");
     }
     if let Ok(sub_op) = CreatePopupMenu() {
-        add_item(sub_op, ID_OPACITY_72, "Trong nhẹ (72%)", cfg.opacity <= 200);
-        add_item(sub_op, ID_OPACITY_88, "Cân bằng (88% - Mặc định)", (201..=238).contains(&cfg.opacity));
-        add_item(sub_op, ID_OPACITY_97, "Gần đặc (97%)", cfg.opacity > 238);
+        add_item(sub_op, ID_OPACITY_72, "Trong vừa (78%)", cfg.opacity <= 215);
+        add_item(sub_op, ID_OPACITY_88, "Hơi trong (90%)", (216..=245).contains(&cfg.opacity));
+        add_item(sub_op, ID_OPACITY_97, "Đục hoàn toàn (100% - Mặc định)", cfg.opacity > 245);
         add_sub(menu, sub_op, "Độ mờ nền");
     }
     if let Ok(sub_font) = CreatePopupMenu() {
