@@ -89,6 +89,7 @@ pub enum TranslateEngine {
     Auto,
     GoogleOnly,
     MyMemoryOnly,
+    LlmApi,
 }
 
 impl TranslateEngine {
@@ -97,6 +98,7 @@ impl TranslateEngine {
             Self::Auto => "auto",
             Self::GoogleOnly => "google",
             Self::MyMemoryOnly => "mymemory",
+            Self::LlmApi => "llm",
         }
     }
 
@@ -104,7 +106,80 @@ impl TranslateEngine {
         match s.trim().to_ascii_lowercase().as_str() {
             "google" => Self::GoogleOnly,
             "mymemory" => Self::MyMemoryOnly,
+            "llm" | "llm_api" | "openai" | "gemini" | "deepseek" => Self::LlmApi,
             _ => Self::Auto,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CaptureBackend {
+    Auto,
+    Wgc,
+    Dxgi,
+    BitBlt,
+}
+
+impl CaptureBackend {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Wgc => "wgc",
+            Self::Dxgi => "dxgi",
+            Self::BitBlt => "bitblt",
+        }
+    }
+
+    pub fn from_str(s: &str) -> Self {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "wgc" => Self::Wgc,
+            "dxgi" => Self::Dxgi,
+            "bitblt" | "gdi" => Self::BitBlt,
+            _ => Self::Auto,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OverlayMode {
+    Inline,
+    DetachedBar,
+}
+
+impl OverlayMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Inline => "inline",
+            Self::DetachedBar => "detached_bar",
+        }
+    }
+
+    pub fn from_str(s: &str) -> Self {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "detached" | "detached_bar" | "bar" => Self::DetachedBar,
+            _ => Self::Inline,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RenderBackend {
+    DirectComposition,
+    GdiLayered,
+}
+
+impl RenderBackend {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::DirectComposition => "dcomp",
+            Self::GdiLayered => "gdi",
+        }
+    }
+
+    pub fn from_str(s: &str) -> Self {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "gdi" | "gdi_layered" | "layered" => Self::GdiLayered,
+            _ => Self::DirectComposition,
         }
     }
 }
@@ -144,6 +219,13 @@ pub struct Config {
     pub font: FontChoice,
     pub font_scale: f32,
     pub engine: TranslateEngine,
+    pub capture_backend: CaptureBackend,
+    pub overlay_mode: OverlayMode,
+    pub render_backend: RenderBackend,
+    pub ace_safe: bool,
+    pub llm_url: String,
+    pub llm_model: String,
+    pub llm_api_key: String,
 }
 
 impl Default for Config {
@@ -157,11 +239,24 @@ impl Default for Config {
             font: FontChoice::BeVietnamPro,
             font_scale: 1.0,
             engine: TranslateEngine::Auto,
+            capture_backend: CaptureBackend::Auto,
+            overlay_mode: OverlayMode::Inline,
+            render_backend: RenderBackend::DirectComposition,
+            ace_safe: true,
+            llm_url: String::new(),
+            llm_model: String::new(),
+            llm_api_key: String::new(),
         }
     }
 }
 
 impl Config {
+    pub fn effective_llm_api_key(&self) -> String {
+        if !self.llm_api_key.trim().is_empty() {
+            return self.llm_api_key.trim().to_string();
+        }
+        std::env::var("DICHGAME_LLM_API_KEY").unwrap_or_default().trim().to_string()
+    }
     pub fn load(dir: &Path) -> Self {
         let content = fs::read_to_string(dir.join(CONFIG_FILE)).unwrap_or_default();
         let mut cfg = Self::parse(&content);
@@ -215,6 +310,15 @@ impl Config {
                     }
                 }
                 "engine" => cfg.engine = TranslateEngine::from_str(v),
+                "capture_backend" => cfg.capture_backend = CaptureBackend::from_str(v),
+                "overlay_mode" => cfg.overlay_mode = OverlayMode::from_str(v),
+                "render_backend" => cfg.render_backend = RenderBackend::from_str(v),
+                "ace_safe" => {
+                    cfg.ace_safe = !matches!(v.to_ascii_lowercase().as_str(), "0" | "false" | "off" | "no");
+                }
+                "llm_url" => cfg.llm_url = v.to_string(),
+                "llm_model" => cfg.llm_model = v.to_string(),
+                "llm_api_key" => cfg.llm_api_key = v.to_string(),
                 _ => {}
             }
         }
@@ -242,14 +346,28 @@ impl Config {
              opacity={}\n\
              font={}\n\
              font_scale={:.2}\n\
-             engine={}\n",
+             engine={}\n\
+             capture_backend={}\n\
+             overlay_mode={}\n\
+             render_backend={}\n\
+             ace_safe={}\n\
+             llm_url={}\n\
+             llm_model={}\n\
+             llm_api_key={}\n",
             self.mode.as_str(),
             self.preferred_auto_mode.as_str(),
             self.theme.as_str(),
             self.opacity,
             self.font.as_str(),
             self.font_scale,
-            self.engine.as_str()
+            self.engine.as_str(),
+            self.capture_backend.as_str(),
+            self.overlay_mode.as_str(),
+            self.render_backend.as_str(),
+            if self.ace_safe { "true" } else { "false" },
+            self.llm_url.trim(),
+            self.llm_model.trim(),
+            self.llm_api_key.trim()
         )
     }
 }

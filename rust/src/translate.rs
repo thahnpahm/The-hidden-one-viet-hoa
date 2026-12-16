@@ -1,9 +1,12 @@
-//! Bộ dịch lai 3 tầng: cache `cache.tsv`, thuật ngữ 0ms, Google `gtx` POST -> Google `clients5` POST -> MyMemory.
+//! Bộ dịch lai 4 tầng:
+//! 1) Thuật ngữ 0ms (`==` & toàn `=`) + Cache `cache.tsv`
+//! 2) Google `gtx` POST -> Google `clients5` POST -> MyMemory (có backoff cả khi timeout/lỗi mạng)
+//! 3) Tùy chọn LLM API tương thích OpenAI (`Gemini` / `DeepSeek` / `Ollama`) dịch ngữ cảnh kiếm hiệp/dị nhân theo lô JSON.
 
 use std::{
     collections::HashMap,
     fs,
-    io::Write,
+    io::{BufWriter, Write},
     path::{Path, PathBuf},
     thread,
     time::{Duration, Instant, SystemTime},
@@ -11,26 +14,52 @@ use std::{
 
 use crate::{
     config::TranslateEngine,
-    glossary::{lookup_exact, needs_translation, parse_glossary, postprocess_vi, protect, restore, Glossary},
+    glossary::{lookup_exact, needs_translation, parse_glossary, postprocess_vi, restore, Glossary},
 };
 
 const BLOCK_PAUSE: Duration = Duration::from_secs(60);
+const NET_ERR_PAUSE: Duration = Duration::from_secs(15);
 const MIN_GAP: Duration = Duration::from_millis(650);
 pub const BATCH_CHARS: usize = 800;
 
 const UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 
+#[derive(Clone, Debug)]
+pub struct LlmConfig {
+    pub url: String,
+    pub model: String,
+    pub api_key: String,
+}
+
+#[derive(Clone, Debug)]
+pub struct MissEntry {
+    pub key: String,
+}
+
+#[derive(Clone, Debug)]
+pub enum LinePlan {
+    Direct(String),
+    Pending { key: String, vals: Vec<String> },
+}
+
+pub struct LocalResolve {
+    /// Giá trị đã có sẵn ngay tại `0ms` (`Some`) hoặc đang chờ mạng (`None`).
+    pub items: Vec<Option<String>>,
+    pub plan: Vec<LinePlan>,
+    pub misses: Vec<MissEntry>,
+    pub matched_glossary: Vec<(String, String)>,
+}
+
 pub struct Translator {
-    agent: ureq::Agent,
     pub cache: HashMap<String, String>,
     pub cache_file: PathBuf,
     pub gloss_file: PathBuf,
     pub gloss: Glossary,
     gloss_mtime: Option<SystemTime>,
-    gtx_blocked_until: Option<Instant>,
-    c5_blocked_until: Option<Instant>,
-    last_call: Option<Instant>,
     pub engine: TranslateEngine,
+    pub llm: LlmConfig,
+    #[cfg(test)]
+    net: NetTranslateClient,
 }
 
 impl Translator {
@@ -38,16 +67,19 @@ impl Translator {
         let cache_file = dir.join("cache.tsv");
         let cache = load_cache(&cache_file);
         Self {
-            agent: build_http_agent(),
             cache,
             cache_file,
             gloss_file: dir.join("thuat_ngu.txt"),
             gloss: Glossary::default(),
             gloss_mtime: None,
-            gtx_blocked_until: None,
-            c5_blocked_until: None,
-            last_call: None,
             engine,
+            llm: LlmConfig {
+                url: String::new(),
+                model: String::new(),
+                api_key: String::new(),
+            },
+            #[cfg(test)]
+            net: NetTranslateClient::new(),
         }
     }
 
@@ -67,54 +99,64 @@ impl Translator {
         let _ = fs::remove_file(&self.cache_file);
     }
 
-    /// Dịch nhiều cụm một lượt:
-    /// 1) Khớp nguyên cụm `==` -> 0ms
-    /// 2) Chỉ toàn thuật ngữ `=` + dấu câu -> 0ms
-    /// 3) Cache `cache.tsv` -> tức thì
-    /// 4) Gộp các câu mới vào ít lần gọi POST / dự phòng nhất.
-    pub fn translate_all(&mut self, srcs: &[String]) -> (Vec<String>, bool) {
-        enum Resolution {
-            Direct(String),
-            Protected(String, Vec<String>),
-        }
-
+    /// Giải quyết tức thì (`0ms`) mọi dòng khớp thuật ngữ / đã nằm trong `cache.tsv`, đồng thời gom danh sách dòng miss.
+    pub fn resolve_local(&self, srcs: &[String]) -> LocalResolve {
         let mut plan = Vec::with_capacity(srcs.len());
-        let mut miss = Vec::new();
+        let mut items = Vec::with_capacity(srcs.len());
+        let mut seen_miss: HashMap<String, ()> = HashMap::new();
+        let mut misses = Vec::new();
+        let mut miss_raw = Vec::new();
 
         for s in srcs {
             if let Some(exact) = lookup_exact(s, &self.gloss) {
-                plan.push(Resolution::Direct(exact));
+                items.push(Some(exact.clone()));
+                plan.push(LinePlan::Direct(exact));
                 continue;
             }
-            let (p, vals) = protect(s, &self.gloss.inline);
+            let (p, vals) = self.gloss.protect_text(s);
             if !needs_translation(&p) {
-                plan.push(Resolution::Direct(postprocess_vi(&restore(&p, &vals))));
+                let vi = postprocess_vi(&restore(&p, &vals));
+                items.push(Some(vi.clone()));
+                plan.push(LinePlan::Direct(vi));
                 continue;
             }
             let key = sanitize_tsv(&p);
-            if !self.cache.contains_key(&key) {
-                miss.push(key.clone());
+            if let Some(cached) = self.cache.get(&key) {
+                let vi = postprocess_vi(&restore(cached, &vals));
+                items.push(Some(vi));
+            } else {
+                items.push(None);
+                if !seen_miss.contains_key(&key) {
+                    seen_miss.insert(key.clone(), ());
+                    misses.push(MissEntry { key: key.clone() });
+                    miss_raw.push(s.clone());
+                }
             }
-            plan.push(Resolution::Protected(key, vals));
+            plan.push(LinePlan::Pending { key, vals });
         }
 
-        miss.sort();
-        miss.dedup();
+        let matched_glossary = if misses.is_empty() {
+            Vec::new()
+        } else {
+            self.gloss.matched_terms_for_batch(&miss_raw)
+        };
 
-        let mut err = String::new();
-        if !miss.is_empty() {
-            if let Err(e) = self.fetch(&miss) {
-                err = e;
-            }
+        LocalResolve {
+            items,
+            plan,
+            misses,
+            matched_glossary,
         }
+    }
 
+    pub fn apply_resolved(&self, plan: &[LinePlan], err: &str) -> (Vec<String>, bool) {
         let mut ok = true;
         let out = plan
-            .into_iter()
+            .iter()
             .map(|r| match r {
-                Resolution::Direct(v) => v,
-                Resolution::Protected(key, vals) => match self.cache.get(&key) {
-                    Some(v) => postprocess_vi(&restore(v, &vals)),
+                LinePlan::Direct(v) => v.clone(),
+                LinePlan::Pending { key, vals } => match self.cache.get(key) {
+                    Some(v) => postprocess_vi(&restore(v, vals)),
                     None => {
                         ok = false;
                         format!("[lỗi dịch: {err}]")
@@ -122,24 +164,118 @@ impl Translator {
                 },
             })
             .collect();
-
         (out, ok)
     }
 
-    fn fetch(&mut self, miss: &[String]) -> std::result::Result<(), String> {
+    /// Ghi cả lô cặp dịch mới vào `cache.tsv` chỉ bằng 1 lần mở/đẩy bộ đệm thay vì mở file từng dòng.
+    pub fn store_batch(&mut self, pairs: &[(String, String)]) {
+        let mut clean_pairs = Vec::with_capacity(pairs.len());
+        for (s, v) in pairs {
+            let key = sanitize_tsv(s);
+            let val = sanitize_tsv(v);
+            if !key.is_empty() && !val.is_empty() {
+                clean_pairs.push((key, val));
+            }
+        }
+        if clean_pairs.is_empty() {
+            return;
+        }
+        if let Ok(f) = fs::OpenOptions::new().create(true).append(true).open(&self.cache_file) {
+            let mut w = BufWriter::new(f);
+            for (k, v) in &clean_pairs {
+                let _ = writeln!(w, "{k}\t{v}");
+            }
+            let _ = w.flush();
+        }
+        for (k, v) in clean_pairs {
+            self.cache.insert(k, v);
+        }
+    }
+
+    #[cfg(test)]
+    pub fn store(&mut self, s: &str, v: &str) {
+        self.store_batch(&[(s.to_string(), v.to_string())]);
+    }
+
+    #[cfg(test)]
+    pub fn translate_all(&mut self, srcs: &[String]) -> (Vec<String>, bool) {
+        let res = self.resolve_local(srcs);
+        let mut err = String::new();
+        if !res.misses.is_empty() {
+            let keys: Vec<String> = res.misses.iter().map(|m| m.key.clone()).collect();
+            let (done, ferr) = self.net.fetch_all(&keys, self.engine, &self.llm, &res.matched_glossary);
+            self.store_batch(&done);
+            if let Some(e) = ferr {
+                err = e;
+            }
+        }
+        self.apply_resolved(&res.plan, &err)
+    }
+}
+
+/// Client mạng chạy độc lập trên luồng dịch nền (không giữ khóa `Translator` khi đang chờ HTTP).
+pub struct NetTranslateClient {
+    agent: ureq::Agent,
+    gtx_blocked_until: Option<Instant>,
+    c5_blocked_until: Option<Instant>,
+    last_gtx: Option<Instant>,
+    last_c5: Option<Instant>,
+    last_mm: Option<Instant>,
+    last_llm: Option<Instant>,
+}
+
+impl NetTranslateClient {
+    pub fn new() -> Self {
+        Self {
+            agent: build_http_agent(),
+            gtx_blocked_until: None,
+            c5_blocked_until: None,
+            last_gtx: None,
+            last_c5: None,
+            last_mm: None,
+            last_llm: None,
+        }
+    }
+
+    pub fn fetch_all(
+        &mut self,
+        miss: &[String],
+        engine: TranslateEngine,
+        llm: &LlmConfig,
+        matched_glossary: &[(String, String)],
+    ) -> (Vec<(String, String)>, Option<String>) {
+        let mut all_done = Vec::new();
+        let mut first_err: Option<String> = None;
+
         for chunk in chunks(miss, BATCH_CHARS) {
-            let mut done = vec![];
-            let res = match self.engine {
+            let mut done = Vec::new();
+            let res = match engine {
                 TranslateEngine::Auto => self.fetch_auto(&chunk, &mut done),
                 TranslateEngine::GoogleOnly => self.fetch_google_gtx(&chunk, &mut done),
                 TranslateEngine::MyMemoryOnly => self.fetch_mymemory(&chunk, &mut done),
+                TranslateEngine::LlmApi => {
+                    match self.fetch_llm(&chunk, llm, matched_glossary, &mut done) {
+                        Ok(()) => Ok(()),
+                        Err(llm_err) => {
+                            let rem = remaining_items(&chunk, &done);
+                            if rem.is_empty() {
+                                Ok(())
+                            } else {
+                                self.fetch_auto(&rem, &mut done)
+                                    .map_err(|e| format!("LLM: {llm_err} | {e}"))
+                            }
+                        }
+                    }
+                }
             };
-            for (s, v) in done {
-                self.store(&s, &v);
+            all_done.extend(done);
+            if let Err(e) = res {
+                if first_err.is_none() {
+                    first_err = Some(e);
+                }
             }
-            res?;
         }
-        Ok(())
+        (all_done, first_err)
     }
 
     fn fetch_auto(
@@ -188,17 +324,20 @@ impl Translator {
         done: &mut Vec<(String, String)>,
     ) -> std::result::Result<(), String> {
         if self.gtx_blocked_until.is_some_and(|t| Instant::now() < t) {
-            return Err("tạm chặn 60s".into());
+            return Err("tạm nghỉ".into());
         }
-        let (agent, last) = (&self.agent, &mut self.last_call);
+        let (agent, last) = (&self.agent, &mut self.last_gtx);
         let res = split_translate(chunk, done, &mut |q: &str| {
-            throttle(last);
+            throttle(last, MIN_GAP);
             google_gtx_post(agent, q)
         });
         if let Err(ref e) = res {
-            if e.contains("429") || e.contains("403") {
-                self.gtx_blocked_until = Some(Instant::now() + BLOCK_PAUSE);
-            }
+            let pause = if e.contains("429") || e.contains("403") {
+                BLOCK_PAUSE
+            } else {
+                NET_ERR_PAUSE
+            };
+            self.gtx_blocked_until = Some(Instant::now() + pause);
         }
         res
     }
@@ -209,17 +348,20 @@ impl Translator {
         done: &mut Vec<(String, String)>,
     ) -> std::result::Result<(), String> {
         if self.c5_blocked_until.is_some_and(|t| Instant::now() < t) {
-            return Err("tạm chặn 60s".into());
+            return Err("tạm nghỉ".into());
         }
-        let (agent, last) = (&self.agent, &mut self.last_call);
+        let (agent, last) = (&self.agent, &mut self.last_c5);
         let res = split_translate(chunk, done, &mut |q: &str| {
-            throttle(last);
+            throttle(last, MIN_GAP);
             google_clients5_post(agent, q)
         });
         if let Err(ref e) = res {
-            if e.contains("429") || e.contains("403") {
-                self.c5_blocked_until = Some(Instant::now() + BLOCK_PAUSE);
-            }
+            let pause = if e.contains("429") || e.contains("403") {
+                BLOCK_PAUSE
+            } else {
+                NET_ERR_PAUSE
+            };
+            self.c5_blocked_until = Some(Instant::now() + pause);
         }
         res
     }
@@ -230,24 +372,126 @@ impl Translator {
         done: &mut Vec<(String, String)>,
     ) -> std::result::Result<(), String> {
         for item in chunk {
-            throttle(&mut self.last_call);
+            throttle(&mut self.last_mm, MIN_GAP);
             let vi = mymemory_translate(&self.agent, item)?;
             done.push((item.clone(), vi));
         }
         Ok(())
     }
 
-    pub fn store(&mut self, s: &str, v: &str) {
-        let key = sanitize_tsv(s);
-        let val = sanitize_tsv(v);
-        if key.is_empty() || val.is_empty() {
-            return;
+    fn fetch_llm(
+        &mut self,
+        chunk: &[String],
+        llm: &LlmConfig,
+        matched_glossary: &[(String, String)],
+        done: &mut Vec<(String, String)>,
+    ) -> std::result::Result<(), String> {
+        let base_url = llm.url.trim();
+        let model = llm.model.trim();
+        if base_url.is_empty() || model.is_empty() {
+            return Err("chưa cấu hình llm_url/llm_model trong cau_hinh.ini".into());
         }
-        if let Ok(mut f) = fs::OpenOptions::new().create(true).append(true).open(&self.cache_file) {
-            let _ = writeln!(f, "{key}\t{val}");
+        let endpoint = normalize_llm_endpoint(base_url);
+        let api_key = llm.api_key.trim();
+        throttle(&mut self.last_llm, Duration::from_millis(120));
+
+        let mut sys = String::from(
+            "Bạn là biên dịch viên game kiếm hiệp / dị nhân Trung Quốc 'The Hidden One (异人之下)' sang tiếng Việt.\n\
+             Quy tắc:\n\
+             1. Văn phong tự nhiên, đúng chất võ hiệp/đô thị dị nhân (ta/ngươi, sư phụ, tiền bối, giữ tên chiêu thức Hán-Việt mượt mà), ngắn gọn vừa khung UI game.\n\
+             2. Tuyệt đối GIỮ NGUYÊN mọi mã giữ chỗ dạng ZX0X, ZX1X, ZX2X... đúng y hệt chữ hoa/thường.\n\
+             3. Trả về DUY NHẤT JSON đúng cấu trúc {\"t\": [\"...\"]} với số phần tử BẰNG ĐÚNG số câu trong mảng `lines` đầu vào.",
+        );
+        if !matched_glossary.is_empty() {
+            sys.push_str("\nThuật ngữ tham khảo:");
+            for (zh, vi) in matched_glossary.iter().take(20) {
+                sys.push_str(&format!("\n- {zh} -> {vi}"));
+            }
         }
-        self.cache.insert(key, val);
+        let user_msg = serde_json::json!({ "lines": chunk }).to_string();
+
+        let call = |use_json_fmt: bool| -> std::result::Result<Vec<String>, (bool, String)> {
+            let mut payload = serde_json::json!({
+                "model": model,
+                "temperature": 0.2,
+                "messages": [
+                    { "role": "system", "content": sys },
+                    { "role": "user", "content": user_msg }
+                ]
+            });
+            if use_json_fmt {
+                payload["response_format"] = serde_json::json!({ "type": "json_object" });
+            }
+            let mut req = self.agent.post(&endpoint).header("Content-Type", "application/json");
+            if !api_key.is_empty() {
+                req = req.header("Authorization", &format!("Bearer {api_key}"));
+            }
+            let mut resp = req.send(payload.to_string()).map_err(|e| {
+                let s = e.to_string();
+                let is_400 = s.contains("400");
+                (is_400, s)
+            })?;
+            let body = resp.body_mut().read_to_string().map_err(|e| (false, e.to_string()))?;
+            let v: serde_json::Value =
+                serde_json::from_str(&body).map_err(|e| (false, e.to_string()))?;
+            let content = v["choices"][0]["message"]["content"]
+                .as_str()
+                .ok_or_else(|| (false, "thiếu choices[0].message.content".to_string()))?;
+            parse_llm_translations(content, chunk.len())
+                .ok_or_else(|| (false, "JSON phản hồi LLM không khớp số dòng".to_string()))
+        };
+
+        let translations = match call(true) {
+            Ok(v) => v,
+            Err((true, _)) => call(false).map_err(|(_, e)| e)?,
+            Err((false, e)) => return Err(e),
+        };
+        done.extend(chunk.iter().cloned().zip(translations));
+        Ok(())
     }
+}
+
+pub fn normalize_llm_endpoint(base: &str) -> String {
+    let trimmed = base.trim().trim_end_matches('/');
+    if trimmed.ends_with("/chat/completions") {
+        trimmed.to_string()
+    } else {
+        format!("{trimmed}/chat/completions")
+    }
+}
+
+/// Phân tích chuỗi trả lời của LLM (chịu được `<think>...</think>` và khung ```json ... ```).
+pub fn parse_llm_translations(content: &str, expected: usize) -> Option<Vec<String>> {
+    let mut s = content.trim();
+    if let Some(end_think) = s.rfind("</think>") {
+        s = s[end_think + "</think>".len()..].trim();
+    }
+    if s.starts_with("```") {
+        if let Some(nl) = s.find('\n') {
+            s = &s[nl + 1..];
+        }
+        if let Some(end_fence) = s.rfind("```") {
+            s = &s[..end_fence];
+        }
+        s = s.trim();
+    }
+    let val: serde_json::Value = serde_json::from_str(s).ok()?;
+    let arr = val["t"]
+        .as_array()
+        .or_else(|| val.as_array())
+        .or_else(|| val["translations"].as_array())?;
+    if arr.len() != expected {
+        return None;
+    }
+    let mut out = Vec::with_capacity(expected);
+    for item in arr {
+        let t = item.as_str()?.trim();
+        if t.is_empty() {
+            return None;
+        }
+        out.push(t.to_string());
+    }
+    Some(out)
 }
 
 pub fn build_http_agent() -> ureq::Agent {
@@ -304,9 +548,9 @@ pub fn sanitize_tsv(s: &str) -> String {
     s.replace(['\t', '\r', '\n'], " ").trim().to_string()
 }
 
-fn throttle(last: &mut Option<Instant>) {
+fn throttle(last: &mut Option<Instant>, gap: Duration) {
     if let Some(t) = *last {
-        thread::sleep(MIN_GAP.saturating_sub(t.elapsed()));
+        thread::sleep(gap.saturating_sub(t.elapsed()));
     }
     *last = Some(Instant::now());
 }

@@ -1,34 +1,34 @@
-//! Chụp màn hình zero-copy (`ScreenCapturer` dùng lại DIBSection) và bộ OCR PP-OCRv5 trực tiếp qua `ort`
-//! (không spin-wait, giới hạn 2 luồng nhẹ nhàng, cache từng dòng ở độ phân giải gốc).
+//! Bộ OCR PP-OCRv5 trực tiếp qua `ort`:
+//! - Tải model `.opt.onnx` tối ưu sẵn & tự nhận model `_int8.onnx` nếu có, từ điển `DictTable` 1 lần cấp phát
+//! - Lưới ô thay đổi 16×9 (`TileGridTracker`) chỉ quét lại vùng biến đổi (bỏ qua nhiễu TAA/dither)
+//! - Thu nhỏ box-filter (area average) + bảng tra LUT 256 phần tử cho nét chữ Hán sắc nét
+//! - Nhận dạng theo lô (`REC_BATCH_MAX = 8`) chia xô chiều rộng cố định + `LineRecCache` LRU dung sai nhiễu
+//! - Ưu tiên giữ phụ đề đáy màn hình khi nhiều cụm chữ vượt giới hạn dòng
 
-use std::{collections::HashMap, ffi::c_void, mem::size_of, path::Path};
+use std::{
+    collections::HashMap,
+    fs,
+    path::{Path, PathBuf},
+};
 
 use ort::{
     environment::Environment,
     session::{builder::GraphOptimizationLevel, Session},
     value::TensorRef,
 };
-use windows::{
-    core::Result,
-    Win32::{
-        Foundation::{E_FAIL, E_INVALIDARG, HWND, POINT, RECT},
-        Graphics::Gdi::{
-            BitBlt, ClientToScreen, CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject,
-            GdiFlush, GetDC, GetMonitorInfoW, MonitorFromWindow, ReleaseDC, SelectObject,
-            BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, HBITMAP, HDC, HGDIOBJ,
-            MONITORINFO, MONITOR_DEFAULTTOPRIMARY, SRCCOPY,
-        },
-        UI::WindowsAndMessaging::{
-            GetClientRect, GetForegroundWindow, GetSystemMetrics, SM_CXSCREEN, SM_CYSCREEN,
-        },
-    },
-};
+use windows::Win32::Foundation::RECT;
 
 const DET_MEAN: [f32; 3] = [0.485, 0.456, 0.406];
 const DET_STD: [f32; 3] = [0.229, 0.224, 0.225];
 const DET_THRESH: f32 = 0.30;
 const DET_BOX_THRESH: f32 = 0.55;
 const REC_H: usize = 48;
+const REC_BATCH_MAX: usize = 8;
+const REC_BUCKETS: [usize; 8] = [64, 128, 192, 256, 384, 512, 768, 1024];
+
+pub const TILE_COLS: usize = 16;
+pub const TILE_ROWS: usize = 9;
+const TILE_COUNT: usize = TILE_COLS * TILE_ROWS;
 
 #[derive(Clone, Copy, Debug)]
 pub struct OcrOpts {
@@ -54,7 +54,6 @@ impl OcrOpts {
         Self {
             min_score: 0.62,
             min_box_h: 12.0,
-            // 640px chạy det.onnx ~60ms thay vì >140ms, vẫn bắt rõ chữ menu & phụ đề game.
             max_side: 640,
             strict_single_char: true,
             max_lines: 45,
@@ -73,8 +72,40 @@ pub struct Para {
     pub text: String,
 }
 
-/// Động cơ OCR PP-OCRv5 chạy trực tiếp qua `ort`:
-/// 1 session det + 1 session rec (tiết kiệm ~150 MB RAM), 2 luồng non-spinning để không giật game.
+/// Bảng từ điển phẳng (1 vùng nhớ liên tục thay vì 18.385 `String` rời rạc).
+pub struct DictTable {
+    data: String,
+    spans: Vec<(u32, u16)>,
+}
+
+impl DictTable {
+    pub fn from_str(s: &str) -> Self {
+        let mut data = String::with_capacity(s.len());
+        let mut spans = Vec::with_capacity(18_500);
+        for line in s.lines() {
+            let start = data.len() as u32;
+            let len = line.len().min(u16::MAX as usize) as u16;
+            data.push_str(&line[..len as usize]);
+            spans.push((start, len));
+        }
+        Self { data, spans }
+    }
+
+    #[inline]
+    pub fn get(&self, idx: usize) -> Option<&str> {
+        let &(start, len) = self.spans.get(idx)?;
+        let s = start as usize;
+        Some(&self.data[s..s + len as usize])
+    }
+
+    #[cfg(test)]
+    pub fn from_slice(keys: &[String]) -> Self {
+        let joined = keys.join("\n");
+        Self::from_str(&joined)
+    }
+}
+
+/// Động cơ OCR PP-OCRv5 chạy trực tiếp qua `ort`: 2 luồng non-spinning, LUT chuẩn hóa & batch `rec`.
 pub struct OcrEngine {
     _env: Environment,
     det_session: Session,
@@ -83,30 +114,41 @@ pub struct OcrEngine {
     det_output: String,
     rec_input: String,
     rec_output: String,
-    keys: Vec<String>,
+    keys: DictTable,
+    det_lut: [[f32; 256]; 3],
+    rec_lut: [f32; 256],
     det_buf: Vec<f32>,
     rec_buf: Vec<f32>,
     visited: Vec<u8>,
     bfs_queue: Vec<(usize, usize)>,
 }
 
-/// Nạp ONNX Runtime + model PP-OCRv5 (từ điển 18k chữ, đọc được chữ hiếm như 炁, 醮, 箓).
-pub fn make_engine(dir: &Path) -> std::result::Result<OcrEngine, String> {
-    let _ = ort::init_from(dir.join("onnxruntime.dll"))
-        .map_err(|e| format!("thiếu onnxruntime.dll ({e})"))?;
-    let env = ort::init().build().map_err(|e| e.to_string())?;
-    let read = |f: &str| {
-        std::fs::read(dir.join("models").join(f))
-            .map_err(|e| format!("thiếu models\\{f} ({e})"))
-    };
-    let det_bytes = read("det.onnx")?;
-    let rec_bytes = read("rec.onnx")?;
-    let dict_bytes = read("dict.txt")?;
-    let keys_str = std::str::from_utf8(&dict_bytes).map_err(|e| e.to_string())?;
-    let keys: Vec<String> = keys_str.lines().map(|s| s.to_string()).collect();
+fn pick_model_path(models_dir: &Path, stem: &str) -> std::result::Result<(PathBuf, PathBuf), String> {
+    let int8 = models_dir.join(format!("{stem}_int8.onnx"));
+    if int8.is_file() {
+        return Ok((int8, models_dir.join(format!("{stem}_int8.opt.onnx"))));
+    }
+    let fp32 = models_dir.join(format!("{stem}.onnx"));
+    if fp32.is_file() {
+        return Ok((fp32, models_dir.join(format!("{stem}.opt.onnx"))));
+    }
+    Err(format!("thiếu models\\{stem}.onnx"))
+}
 
-    let build_sess = |bytes: &[u8]| -> std::result::Result<Session, String> {
-        Session::builder(&env)
+fn opt_cache_is_fresh(src: &Path, opt: &Path) -> bool {
+    let (Ok(sm), Ok(om)) = (fs::metadata(src), fs::metadata(opt)) else { return false };
+    if om.len() < 1024 {
+        return false;
+    }
+    match (sm.modified(), om.modified()) {
+        (Ok(st), Ok(ot)) => ot >= st,
+        _ => false,
+    }
+}
+
+fn build_session(env: &Environment, src: &Path, opt: &Path) -> std::result::Result<Session, String> {
+    let make_base = |lvl: GraphOptimizationLevel| -> std::result::Result<_, String> {
+        Session::builder(env)
             .map_err(|e| e.to_string())?
             .with_intra_threads(2)
             .map_err(|e| e.to_string())?
@@ -116,18 +158,78 @@ pub fn make_engine(dir: &Path) -> std::result::Result<OcrEngine, String> {
             .map_err(|e| e.to_string())?
             .with_inter_op_spinning(false)
             .map_err(|e| e.to_string())?
-            .with_optimization_level(GraphOptimizationLevel::Level3)
-            .map_err(|e| e.to_string())?
-            .commit_from_memory(bytes)
+            .with_optimization_level(lvl)
             .map_err(|e| e.to_string())
     };
 
-    let det_session = build_sess(&det_bytes)?;
-    let rec_session = build_sess(&rec_bytes)?;
+    if opt_cache_is_fresh(src, opt) {
+        if let Ok(mut b) = make_base(GraphOptimizationLevel::Disable) {
+            if let Ok(sess) = b.commit_from_file(opt) {
+                return Ok(sess);
+            }
+        }
+        if let Ok(bytes) = fs::read(opt) {
+            if let Ok(mut b) = make_base(GraphOptimizationLevel::Disable) {
+                if let Ok(sess) = b.commit_from_memory(&bytes) {
+                    return Ok(sess);
+                }
+            }
+        }
+    }
+
+    // Chạy tối ưu Level3 và lưu lại `*.opt.onnx` cho các lần mở sau (bỏ qua lỗi nếu thư mục chỉ đọc).
+    if let Ok(b) = make_base(GraphOptimizationLevel::Level3) {
+        if let Ok(mut b_opt) = b.with_optimized_model_path(opt) {
+            if let Ok(sess) = b_opt.commit_from_file(src) {
+                return Ok(sess);
+            }
+        }
+    }
+    if let Ok(mut b) = make_base(GraphOptimizationLevel::Level3) {
+        if let Ok(sess) = b.commit_from_file(src) {
+            return Ok(sess);
+        }
+    }
+    // Dự phòng cuối cùng khi đường dẫn chứa Unicode làm C++ loader từ chối: đọc qua Rust `fs::read`.
+    let bytes = fs::read(src).map_err(|e| format!("không đọc được {} ({e})", src.display()))?;
+    make_base(GraphOptimizationLevel::Level3)?
+        .commit_from_memory(&bytes)
+        .map_err(|e| e.to_string())
+}
+
+fn build_luts() -> ([[f32; 256]; 3], [f32; 256]) {
+    let mut det_lut = [[0.0f32; 256]; 3];
+    let mut rec_lut = [0.0f32; 256];
+    for v in 0..256 {
+        let f = v as f32 / 255.0;
+        for c in 0..3 {
+            det_lut[c][v] = (f - DET_MEAN[c]) / DET_STD[c];
+        }
+        rec_lut[v] = (f - 0.5) * 2.0;
+    }
+    (det_lut, rec_lut)
+}
+
+/// Nạp ONNX Runtime + model PP-OCRv5 (từ điển 18k chữ, đọc được chữ hiếm như 炁, 醮, 箓).
+pub fn make_engine(dir: &Path) -> std::result::Result<OcrEngine, String> {
+    let _ = ort::init_from(dir.join("onnxruntime.dll"))
+        .map_err(|e| format!("thiếu onnxruntime.dll ({e})"))?;
+    let env = ort::init().build().map_err(|e| e.to_string())?;
+    let models_dir = dir.join("models");
+    let (det_src, det_opt) = pick_model_path(&models_dir, "det")?;
+    let (rec_src, rec_opt) = pick_model_path(&models_dir, "rec")?;
+    let dict_str = fs::read_to_string(models_dir.join("dict.txt"))
+        .map_err(|e| format!("thiếu models\\dict.txt ({e})"))?;
+    let keys = DictTable::from_str(&dict_str);
+    drop(dict_str);
+
+    let det_session = build_session(&env, &det_src, &det_opt)?;
+    let rec_session = build_session(&env, &rec_src, &rec_opt)?;
     let det_input = det_session.inputs()[0].name().to_string();
     let det_output = det_session.outputs()[0].name().to_string();
     let rec_input = rec_session.inputs()[0].name().to_string();
     let rec_output = rec_session.outputs()[0].name().to_string();
+    let (det_lut, rec_lut) = build_luts();
 
     Ok(OcrEngine {
         _env: env,
@@ -138,6 +240,8 @@ pub fn make_engine(dir: &Path) -> std::result::Result<OcrEngine, String> {
         rec_input,
         rec_output,
         keys,
+        det_lut,
+        rec_lut,
         det_buf: Vec::new(),
         rec_buf: Vec::new(),
         visited: Vec::new(),
@@ -145,104 +249,175 @@ pub fn make_engine(dir: &Path) -> std::result::Result<OcrEngine, String> {
     })
 }
 
-/// Bộ chụp màn hình dùng lại `DIBSection` 32-bit, không cấp phát/xóa bitmap GDI mỗi nhịp và bỏ copy kép `GetDIBits`.
-pub struct ScreenCapturer {
-    mem_dc: HDC,
-    bmp: HBITMAP,
-    old: HGDIOBJ,
-    bits: *mut u8,
+/// Chọn mốc chiều rộng cố định (`bucket`) gần nhất >= `raw_w` để giữ memory arena ORT gọn và chạy được theo lô.
+pub fn rec_width_bucket(raw_w: usize) -> usize {
+    let clamped = raw_w.clamp(16, 1024);
+    for &b in &REC_BUCKETS {
+        if clamped <= b {
+            return b;
+        }
+    }
+    1024
+}
+
+// ---------------- Lưới ô thay đổi 16×9 & Cache từng dòng LRU ----------------
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum TileDiff {
+    Clean,
+    Partial(RECT),
+    Full,
+}
+
+/// Theo dõi 16×9 ô ảnh lượng tử hóa (±4 LSB không làm bẩn ô) để khoanh đúng vùng đổi chữ thay vì `det` toàn màn hình.
+pub struct TileGridTracker {
+    hashes: [u64; TILE_COUNT],
     w: i32,
     h: i32,
+    valid: bool,
+    pub cached_lines: Vec<Para>,
 }
 
-impl ScreenCapturer {
+impl Default for TileGridTracker {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl TileGridTracker {
     pub fn new() -> Self {
         Self {
-            mem_dc: HDC::default(),
-            bmp: HBITMAP::default(),
-            old: HGDIOBJ::default(),
-            bits: std::ptr::null_mut(),
+            hashes: [0; TILE_COUNT],
             w: 0,
             h: 0,
+            valid: false,
+            cached_lines: Vec::new(),
         }
     }
 
-    pub fn capture(&mut self, r: RECT) -> Result<&[u8]> {
-        let (w, h) = (r.right - r.left, r.bottom - r.top);
-        if w <= 0 || h <= 0 {
-            return Err(windows::core::Error::from(E_INVALIDARG));
+    pub fn invalidate(&mut self) {
+        self.valid = false;
+        self.w = 0;
+        self.h = 0;
+        self.cached_lines.clear();
+    }
+
+    pub fn diff_and_update(&mut self, px: &[u8], w: i32, h: i32) -> TileDiff {
+        if w <= 0 || h <= 0 || px.len() < (w as usize) * (h as usize) * 4 {
+            self.invalidate();
+            return TileDiff::Full;
         }
-        unsafe {
-            let scr = GetDC(None);
-            if self.mem_dc.is_invalid() {
-                self.mem_dc = CreateCompatibleDC(Some(scr));
-                if self.mem_dc.is_invalid() {
-                    ReleaseDC(None, scr);
-                    return Err(windows::core::Error::from(E_FAIL));
+
+        let mut next = [0xcbf2_9ce4_8422_2325u64; TILE_COUNT];
+        let stride = (w as usize) * 4;
+        let step_x = (w / (TILE_COLS as i32 * 8)).max(1) as usize;
+        let step_y = (h / (TILE_ROWS as i32 * 8)).max(1) as usize;
+
+        for ty in 0..TILE_ROWS {
+            let y0 = (ty as i32 * h) / TILE_ROWS as i32;
+            let y1 = ((ty as i32 + 1) * h) / TILE_ROWS as i32;
+            for tx in 0..TILE_COLS {
+                let x0 = (tx as i32 * w) / TILE_COLS as i32;
+                let x1 = ((tx as i32 + 1) * w) / TILE_COLS as i32;
+                let mut hv: u64 = 0xcbf2_9ce4_8422_2325;
+                let mut y = y0 as usize;
+                while y < y1 as usize {
+                    let row = &px[y * stride..];
+                    let mut x = x0 as usize;
+                    while x < x1 as usize {
+                        let p = x * 4;
+                        let q = ((row[p] >> 3) as u64)
+                            | (((row[p + 1] >> 3) as u64) << 5)
+                            | (((row[p + 2] >> 3) as u64) << 10);
+                        hv ^= q;
+                        hv = hv.wrapping_mul(0x1000_0000_01b3);
+                        x += step_x;
+                    }
+                    y += step_y;
+                }
+                next[ty * TILE_COLS + tx] = hv;
+            }
+        }
+
+        if !self.valid || self.w != w || self.h != h {
+            self.hashes = next;
+            self.w = w;
+            self.h = h;
+            self.valid = true;
+            self.cached_lines.clear();
+            return TileDiff::Full;
+        }
+
+        let mut dirty_cnt = 0usize;
+        let (mut min_tx, mut min_ty, mut max_tx, mut max_ty) = (TILE_COLS, TILE_ROWS, 0usize, 0usize);
+        for ty in 0..TILE_ROWS {
+            for tx in 0..TILE_COLS {
+                let i = ty * TILE_COLS + tx;
+                if next[i] != self.hashes[i] {
+                    dirty_cnt += 1;
+                    min_tx = min_tx.min(tx);
+                    min_ty = min_ty.min(ty);
+                    max_tx = max_tx.max(tx);
+                    max_ty = max_ty.max(ty);
                 }
             }
-            if self.w != w || self.h != h || self.bits.is_null() {
-                self.free_bmp();
-                let bi = BITMAPINFO {
-                    bmiHeader: BITMAPINFOHEADER {
-                        biSize: size_of::<BITMAPINFOHEADER>() as u32,
-                        biWidth: w,
-                        biHeight: -h,
-                        biPlanes: 1,
-                        biBitCount: 32,
-                        biCompression: BI_RGB.0,
-                        ..Default::default()
-                    },
-                    ..Default::default()
-                };
-                let mut ptr: *mut c_void = std::ptr::null_mut();
-                let bmp = CreateDIBSection(Some(scr), &bi, DIB_RGB_COLORS, &mut ptr, None, 0)?;
-                self.old = SelectObject(self.mem_dc, bmp.into());
-                self.bmp = bmp;
-                self.bits = ptr as *mut u8;
-                self.w = w;
-                self.h = h;
-            }
-            let ok = BitBlt(self.mem_dc, 0, 0, w, h, Some(scr), r.left, r.top, SRCCOPY);
-            let _ = GdiFlush();
-            ReleaseDC(None, scr);
-            ok?;
-            let len = (w as usize) * (h as usize) * 4;
-            Ok(std::slice::from_raw_parts(self.bits, len))
         }
-    }
+        self.hashes = next;
 
-    unsafe fn free_bmp(&mut self) {
-        if !self.bmp.is_invalid() {
-            if !self.mem_dc.is_invalid() && !self.old.is_invalid() {
-                SelectObject(self.mem_dc, self.old);
-            }
-            let _ = DeleteObject(self.bmp.into());
-            self.bmp = HBITMAP::default();
-            self.old = HGDIOBJ::default();
-            self.bits = std::ptr::null_mut();
-            self.w = 0;
-            self.h = 0;
+        if dirty_cnt == 0 {
+            return TileDiff::Clean;
         }
-    }
-}
+        if dirty_cnt * 100 >= TILE_COUNT * 55 {
+            return TileDiff::Full;
+        }
 
-impl Drop for ScreenCapturer {
-    fn drop(&mut self) {
-        unsafe {
-            self.free_bmp();
-            if !self.mem_dc.is_invalid() {
-                let _ = DeleteDC(self.mem_dc);
-                self.mem_dc = HDC::default();
+        let mut r = RECT {
+            left: ((min_tx as i32 * w) / TILE_COLS as i32 - 24).max(0),
+            top: ((min_ty as i32 * h) / TILE_ROWS as i32 - 24).max(0),
+            right: (((max_tx as i32 + 1) * w) / TILE_COLS as i32 + 24).min(w),
+            bottom: (((max_ty as i32 + 1) * h) / TILE_ROWS as i32 + 24).min(h),
+        };
+        // Mở rộng để không cắt đôi dòng chữ cũ đang nằm vắt ngang mép ô thay đổi.
+        for ln in &self.cached_lines {
+            let lx0 = ln.l.floor() as i32;
+            let ly0 = ln.t.floor() as i32;
+            let lx1 = ln.r.ceil() as i32;
+            let ly1 = ln.b.ceil() as i32;
+            if lx1 > r.left && lx0 < r.right && ly1 > r.top && ly0 < r.bottom {
+                r.left = r.left.min((lx0 - 16).max(0));
+                r.top = r.top.min((ly0 - 16).max(0));
+                r.right = r.right.max((lx1 + 16).min(w));
+                r.bottom = r.bottom.max((ly1 + 16).min(h));
             }
+        }
+
+        // Bảo đảm crop đủ lớn (>= 64px) cho DBNet.
+        if r.right - r.left < 64 && w >= 64 {
+            let cx = (r.left + r.right) / 2;
+            r.left = (cx - 32).clamp(0, w - 64);
+            r.right = (r.left + 64).min(w);
+        }
+        if r.bottom - r.top < 64 && h >= 64 {
+            let cy = (r.top + r.bottom) / 2;
+            r.top = (cy - 32).clamp(0, h - 64);
+            r.bottom = (r.top + 64).min(h);
+        }
+
+        let roi_area = ((r.right - r.left).max(0) as i64) * ((r.bottom - r.top).max(0) as i64);
+        let full_area = (w as i64) * (h as i64);
+        if roi_area * 100 >= full_area * 65 {
+            TileDiff::Full
+        } else {
+            TileDiff::Partial(r)
         }
     }
 }
 
-/// Cache nhận dạng từng dòng theo vùng cắt & hash pixel gốc -> bỏ qua `rec.onnx` cho các dòng HUD/menu không đổi.
+/// Cache nhận dạng từng dòng LRU dung sai nhiễu (`LineRecCache`): chịu được rung 3D/±4 LSB & xê dịch nhẹ ±12px.
 #[derive(Default)]
 pub struct LineRecCache {
-    map: HashMap<(i32, i32, i32, i32, u64), (String, f32)>,
+    map: HashMap<(i32, i32, i32, i32, u64), (String, f32, u64)>,
+    tick: u64,
 }
 
 impl LineRecCache {
@@ -252,6 +427,7 @@ impl LineRecCache {
 
     pub fn clear(&mut self) {
         self.map.clear();
+        self.tick = 0;
     }
 
     #[cfg(test)]
@@ -259,80 +435,33 @@ impl LineRecCache {
         self.map.len()
     }
 
-    pub fn get(&self, x0: i32, y0: i32, x1: i32, y1: i32, hash: u64) -> Option<&(String, f32)> {
-        self.map.get(&(x0 / 8, y0 / 8, x1 / 8, y1 / 8, hash))
+    pub fn get(&mut self, x0: i32, y0: i32, x1: i32, y1: i32, hash: u64) -> Option<(String, f32)> {
+        let key = (x0 / 12, y0 / 12, x1 / 12, y1 / 12, hash);
+        self.tick = self.tick.wrapping_add(1);
+        let cur = self.tick;
+        let entry = self.map.get_mut(&key)?;
+        entry.2 = cur;
+        Some((entry.0.clone(), entry.1))
     }
 
     pub fn insert(&mut self, x0: i32, y0: i32, x1: i32, y1: i32, hash: u64, text: String, score: f32) {
-        if self.map.len() >= 256 {
-            self.map.clear();
-        }
-        self.map.insert((x0 / 8, y0 / 8, x1 / 8, y1 / 8, hash), (text, score));
-    }
-}
-
-/// Lấy khung màn hình chứa cửa sổ đang thao tác (bỏ qua chính cửa sổ overlay/chọn vùng).
-pub fn foreground_monitor_rect(own_overlay: HWND, own_select: HWND) -> RECT {
-    unsafe {
-        let fg = GetForegroundWindow();
-        let target = if !fg.is_invalid() && fg != own_overlay && fg != own_select {
-            fg
-        } else {
-            HWND::default()
-        };
-        let hmon = MonitorFromWindow(target, MONITOR_DEFAULTTOPRIMARY);
-        let mut mi = MONITORINFO {
-            cbSize: size_of::<MONITORINFO>() as u32,
-            ..Default::default()
-        };
-        if GetMonitorInfoW(hmon, &mut mi).as_bool() {
-            mi.rcMonitor
-        } else {
-            RECT {
-                left: 0,
-                top: 0,
-                right: GetSystemMetrics(SM_CXSCREEN),
-                bottom: GetSystemMetrics(SM_CYSCREEN),
+        const CAP: usize = 512;
+        if self.map.len() >= CAP {
+            let mut entries: Vec<_> = self.map.iter().map(|(&k, v)| (k, v.2)).collect();
+            entries.sort_unstable_by_key(|&(_, t)| t);
+            for (k, _) in entries.into_iter().take(128) {
+                self.map.remove(&k);
             }
         }
+        self.tick = self.tick.wrapping_add(1);
+        self.map.insert(
+            (x0 / 12, y0 / 12, x1 / 12, y1 / 12, hash),
+            (text, score, self.tick),
+        );
     }
 }
 
-/// Lấy vùng hiển thị (client rect) của cửa sổ game đang mở; trả về `None` nếu cửa sổ quá nhỏ hoặc không hợp lệ.
-pub fn foreground_client_rect(own_overlay: HWND, own_select: HWND) -> Option<RECT> {
-    unsafe {
-        let fg = GetForegroundWindow();
-        if fg.is_invalid() || fg == own_overlay || fg == own_select {
-            return None;
-        }
-        let mut cr = RECT::default();
-        if GetClientRect(fg, &mut cr).is_err() {
-            return None;
-        }
-        let (w, h) = (cr.right - cr.left, cr.bottom - cr.top);
-        if w < 200 || h < 150 {
-            return None;
-        }
-        let mut tl = POINT { x: cr.left, y: cr.top };
-        if !ClientToScreen(fg, &mut tl).as_bool() {
-            return None;
-        }
-        let mon = foreground_monitor_rect(own_overlay, own_select);
-        let r = RECT {
-            left: tl.x.max(mon.left),
-            top: tl.y.max(mon.top),
-            right: (tl.x + w).min(mon.right),
-            bottom: (tl.y + h).min(mon.bottom),
-        };
-        if r.right - r.left >= 200 && r.bottom - r.top >= 150 {
-            Some(r)
-        } else {
-            None
-        }
-    }
-}
-
-/// Hàm băm FNV-1a theo bước điểm ảnh (`pixel_stride = 1` cho vùng nhỏ, `8` cho toàn màn hình).
+/// Hàm băm FNV-1a theo bước điểm ảnh (`pixel_stride = 1` cho vùng nhỏ, `8` cho toàn màn hình, bỏ kênh alpha).
 pub fn hash_frame_strided(px: &[u8], pixel_stride: usize) -> u64 {
     let stride = pixel_stride.max(1);
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
@@ -350,8 +479,8 @@ pub fn hash_frame_strided(px: &[u8], pixel_stride: usize) -> u64 {
     }
     let step_bytes = stride * 4;
     for chunk in px.chunks(step_bytes) {
-        if chunk.len() >= 4 {
-            let v = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]) as u64;
+        if chunk.len() >= 3 {
+            let v = (chunk[0] as u64) | ((chunk[1] as u64) << 8) | ((chunk[2] as u64) << 16);
             h ^= v;
             h = h.wrapping_mul(0x1000_0000_01b3);
         }
@@ -360,6 +489,7 @@ pub fn hash_frame_strided(px: &[u8], pixel_stride: usize) -> u64 {
 }
 
 /// Băm nhanh mọi pixel trong vùng chữ cắt `[x0..x1, y0..y1]` trên ảnh BGRA gốc (bỏ kênh alpha).
+#[cfg(test)]
 pub fn hash_bgra_crop(px: &[u8], w: i32, h: i32, x0: i32, y0: i32, x1: i32, y1: i32) -> u64 {
     let x0 = x0.clamp(0, w);
     let x1 = x1.clamp(x0, w);
@@ -372,6 +502,28 @@ pub fn hash_bgra_crop(px: &[u8], w: i32, h: i32, x0: i32, y0: i32, x1: i32, y1: 
         for x in x0..x1 {
             let i = (x as usize) * 4;
             let rgb = (row[i] as u64) | ((row[i + 1] as u64) << 8) | ((row[i + 2] as u64) << 16);
+            hash ^= rgb;
+            hash = hash.wrapping_mul(0x1000_0000_01b3);
+        }
+    }
+    hash
+}
+
+/// Băm lượng tử hóa (`>> 3`) cho `LineRecCache` để tránh miss khi nền 3D phía sau chữ bán trong suốt dao động nhẹ.
+pub fn hash_bgra_crop_quantized(px: &[u8], w: i32, h: i32, x0: i32, y0: i32, x1: i32, y1: i32) -> u64 {
+    let x0 = x0.clamp(0, w);
+    let x1 = x1.clamp(x0, w);
+    let y0 = y0.clamp(0, h);
+    let y1 = y1.clamp(y0, h);
+    let stride = (w as usize) * 4;
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for y in y0..y1 {
+        let row = &px[(y as usize) * stride..];
+        for x in x0..x1 {
+            let i = (x as usize) * 4;
+            let rgb = ((row[i] >> 3) as u64)
+                | (((row[i + 1] >> 3) as u64) << 5)
+                | (((row[i + 2] >> 3) as u64) << 10);
             hash ^= rgb;
             hash = hash.wrapping_mul(0x1000_0000_01b3);
         }
@@ -413,25 +565,122 @@ pub fn scaled_dims(w: i32, h: i32, max_side: i32) -> (u32, u32, f32) {
     (nw as u32, nh as u32, nw as f32 / w as f32)
 }
 
-pub fn ocr_with_cache(
+/// Khi số dòng quá `max_lines`, ưu tiên giữ **phụ đề vùng đáy màn hình** (35% dưới) và chữ lớn trước thay vì cắt mất đuôi.
+pub fn truncate_prioritizing_subtitles(lines: &mut Vec<Para>, frame_h: f32, max_lines: usize) {
+    if lines.len() <= max_lines {
+        return;
+    }
+    let bot_y = frame_h * 0.65;
+    let mid_y = frame_h * 0.30;
+    lines.sort_by(|a, b| {
+        let tier = |p: &Para| -> u8 {
+            let cy = (p.t + p.b) * 0.5;
+            if cy >= bot_y { 0 } else if cy >= mid_y { 1 } else { 2 }
+        };
+        tier(a)
+            .cmp(&tier(b))
+            .then_with(|| b.h.total_cmp(&a.h))
+            .then_with(|| (b.r - b.l).total_cmp(&(a.r - a.l)))
+    });
+    lines.truncate(max_lines);
+    let cy = |p: &Para| (p.t + p.b) * 0.5;
+    lines.sort_by(|a, b| cy(a).total_cmp(&cy(b)).then_with(|| a.l.total_cmp(&b.l)));
+}
+
+pub fn ocr_with_tiles(
     engine: &mut OcrEngine,
     px: &[u8],
     w: i32,
     h: i32,
     opts: OcrOpts,
     cache: &mut LineRecCache,
+    tracker: &mut TileGridTracker,
+    allow_partial: bool,
 ) -> std::result::Result<Vec<Para>, String> {
     if w <= 0 || h <= 0 {
         return Err("kích thước vùng quét không hợp lệ".into());
     }
 
-    let boxes = detect_boxes(engine, px, w, h, opts)?;
-    let mut lines = join_lines(boxes);
-    if lines.len() > opts.max_lines {
-        lines.truncate(opts.max_lines);
-    }
+    let diff = if allow_partial {
+        tracker.diff_and_update(px, w, h)
+    } else {
+        tracker.invalidate();
+        TileDiff::Full
+    };
 
-    for ln in &mut lines {
+    let mut lines = match diff {
+        TileDiff::Clean if !tracker.cached_lines.is_empty() => tracker.cached_lines.clone(),
+        TileDiff::Partial(dirty_r) if !tracker.cached_lines.is_empty() => {
+            let kept: Vec<Para> = tracker
+                .cached_lines
+                .iter()
+                .filter(|ln| {
+                    !(ln.r > dirty_r.left as f32
+                        && ln.l < dirty_r.right as f32
+                        && ln.b > dirty_r.top as f32
+                        && ln.t < dirty_r.bottom as f32)
+                })
+                .cloned()
+                .collect();
+
+            let mut part_opts = opts;
+            part_opts.max_side = opts.max_side.max(960);
+            let boxes = detect_boxes_roi(
+                engine,
+                px,
+                w,
+                h,
+                dirty_r.left,
+                dirty_r.top,
+                dirty_r.right,
+                dirty_r.bottom,
+                part_opts,
+            )?;
+            let mut new_lines = join_lines(boxes);
+            recognize_lines(engine, px, w, h, opts, cache, &mut new_lines);
+            let mut merged = kept;
+            merged.extend(new_lines);
+            truncate_prioritizing_subtitles(&mut merged, h as f32, opts.max_lines);
+            merged
+        }
+        _ => {
+            let boxes = detect_boxes_roi(engine, px, w, h, 0, 0, w, h, opts)?;
+            let mut full_lines = join_lines(boxes);
+            truncate_prioritizing_subtitles(&mut full_lines, h as f32, opts.max_lines);
+            recognize_lines(engine, px, w, h, opts, cache, &mut full_lines);
+            full_lines
+        }
+    };
+
+    lines.retain(|l| !l.text.is_empty());
+    if allow_partial {
+        tracker.cached_lines = lines.clone();
+    }
+    Ok(join_paras(lines))
+}
+
+struct PendingRec {
+    line_idx: usize,
+    x0: i32,
+    y0: i32,
+    x1: i32,
+    y1: i32,
+    qhash: u64,
+    raw_w: usize,
+    bucket_w: usize,
+}
+
+fn recognize_lines(
+    engine: &mut OcrEngine,
+    px: &[u8],
+    w: i32,
+    h: i32,
+    opts: OcrOpts,
+    cache: &mut LineRecCache,
+    lines: &mut [Para],
+) {
+    let mut pending: Vec<PendingRec> = Vec::new();
+    for (idx, ln) in lines.iter_mut().enumerate() {
         let x0 = (ln.l.floor() as i32 - 2).max(0);
         let y0 = (ln.t.floor() as i32 - 2).max(0);
         let x1 = (ln.r.ceil() as i32 + 2).min(w);
@@ -439,67 +688,165 @@ pub fn ocr_with_cache(
         if x1 - x0 < 4 || y1 - y0 < 4 {
             continue;
         }
-
-        let chash = hash_bgra_crop(px, w, h, x0, y0, x1, y1);
-        let (cleaned, score) = if let Some((cached_t, cached_s)) = cache.get(x0, y0, x1, y1, chash) {
-            (cached_t.clone(), *cached_s)
+        let qhash = hash_bgra_crop_quantized(px, w, h, x0, y0, x1, y1);
+        if let Some((cached_t, cached_s)) = cache.get(x0, y0, x1, y1, qhash) {
+            apply_rec_result(ln, &cached_t, cached_s, opts);
         } else {
-            let (t, s) = match recognize_crop(engine, px, w, h, x0, y0, x1, y1) {
-                Ok((raw_t, s)) if s >= opts.min_score => (clean(&raw_t), s),
-                Ok((_, s)) => (String::new(), s),
-                Err(_) => (String::new(), 0.0),
-            };
-            cache.insert(x0, y0, x1, y1, chash, t.clone(), s);
-            (t, s)
-        };
-
-        if score >= opts.min_score && !cleaned.is_empty() {
-            let cjk_count = cleaned.chars().filter(|&c| is_cjk(c)).count();
-            if opts.strict_single_char && cjk_count == 1 && cleaned.chars().count() == 1 && score < 0.78 {
-                continue;
-            }
-            ln.text = cleaned;
+            let cw = (x1 - x0).max(1) as f32;
+            let ch = (y1 - y0).max(1) as f32;
+            let raw_w = ((REC_H as f32 * cw / ch).ceil() as usize).clamp(16, 1024);
+            let bucket_w = rec_width_bucket(raw_w);
+            pending.push(PendingRec {
+                line_idx: idx,
+                x0,
+                y0,
+                x1,
+                y1,
+                qhash,
+                raw_w,
+                bucket_w,
+            });
         }
     }
-    lines.retain(|l| !l.text.is_empty());
-    Ok(join_paras(lines))
+
+    if pending.is_empty() {
+        return;
+    }
+
+    // Gom các dòng chưa cache theo xô `bucket_w` để chạy nhiều dòng một lượt (`REC_BATCH_MAX = 8`).
+    pending.sort_unstable_by_key(|p| p.bucket_w);
+    let mut start = 0usize;
+    while start < pending.len() {
+        let bw = pending[start].bucket_w;
+        let mut end = start + 1;
+        while end < pending.len() && pending[end].bucket_w == bw && (end - start) < REC_BATCH_MAX {
+            end += 1;
+        }
+        let batch = &pending[start..end];
+        match recognize_batch_slice(engine, px, w, h, batch, bw) {
+            Ok(results) => {
+                for (item, (raw_t, score)) in batch.iter().zip(results) {
+                    let cleaned = if score >= opts.min_score { clean(&raw_t) } else { String::new() };
+                    cache.insert(item.x0, item.y0, item.x1, item.y1, item.qhash, cleaned.clone(), score);
+                    apply_rec_result(&mut lines[item.line_idx], &cleaned, score, opts);
+                }
+            }
+            Err(_) => {
+                for item in batch {
+                    cache.insert(item.x0, item.y0, item.x1, item.y1, item.qhash, String::new(), 0.0);
+                }
+            }
+        }
+        start = end;
+    }
 }
 
-fn detect_boxes(
+fn apply_rec_result(ln: &mut Para, cleaned: &str, score: f32, opts: OcrOpts) {
+    if score >= opts.min_score && !cleaned.is_empty() {
+        let cjk_count = cleaned.chars().filter(|&c| is_cjk(c)).count();
+        if opts.strict_single_char && cjk_count == 1 && cleaned.chars().count() == 1 && score < 0.78 {
+            return;
+        }
+        ln.text = cleaned.to_string();
+    }
+}
+
+fn detect_boxes_roi(
     engine: &mut OcrEngine,
     px: &[u8],
-    w: i32,
-    h: i32,
+    frame_w: i32,
+    frame_h: i32,
+    rx0: i32,
+    ry0: i32,
+    rx1: i32,
+    ry1: i32,
     opts: OcrOpts,
 ) -> std::result::Result<Vec<Para>, String> {
-    let (nw_u, nh_u, scale) = scaled_dims(w, h, opts.max_side);
+    let rx0 = rx0.clamp(0, frame_w);
+    let ry0 = ry0.clamp(0, frame_h);
+    let rx1 = rx1.clamp(rx0 + 1, frame_w);
+    let ry1 = ry1.clamp(ry0 + 1, frame_h);
+    let roi_w = rx1 - rx0;
+    let roi_h = ry1 - ry0;
+
+    let (nw_u, nh_u, scale) = scaled_dims(roi_w, roi_h, opts.max_side);
     let (nw, nh) = (nw_u as usize, nh_u as usize);
     let pad_w = nw.div_ceil(32).max(1) * 32;
     let pad_h = nh.div_ceil(32).max(1) * 32;
     let plane = pad_w * pad_h;
 
     engine.det_buf.resize(3 * plane, 0.0);
-    for c in 0..3 {
-        let fill = -DET_MEAN[c] / DET_STD[c];
-        engine.det_buf[c * plane..(c + 1) * plane].fill(fill);
+    let pad_fills = [-DET_MEAN[0] / DET_STD[0], -DET_MEAN[1] / DET_STD[1], -DET_MEAN[2] / DET_STD[2]];
+
+    // Chỉ tô viền padding phải & dưới thay vì ghi đè toàn bộ buffer.
+    if pad_w > nw {
+        for c in 0..3 {
+            let pf = pad_fills[c];
+            let base = c * plane;
+            for dy in 0..nh {
+                let row = base + dy * pad_w;
+                engine.det_buf[row + nw..row + pad_w].fill(pf);
+            }
+        }
+    }
+    if pad_h > nh {
+        for c in 0..3 {
+            let base = c * plane;
+            engine.det_buf[base + nh * pad_w..base + pad_h * pad_w].fill(pad_fills[c]);
+        }
     }
 
-    let src_stride = (w as usize) * 4;
-    let inv_sx = w as f32 / nw as f32;
-    let inv_sy = h as f32 / nh as f32;
-    for dy in 0..nh {
-        let sy = ((dy as f32 + 0.5) * inv_sy) as i32;
-        let sy = sy.clamp(0, h - 1) as usize;
-        let src_row = sy * src_stride;
-        let dst_row = dy * pad_w;
-        for dx in 0..nw {
-            let sx = ((dx as f32 + 0.5) * inv_sx) as i32;
-            let sx = sx.clamp(0, w - 1) as usize;
-            let sp = src_row + sx * 4;
-            let di = dst_row + dx;
-            engine.det_buf[di] = (px[sp + 2] as f32 / 255.0 - DET_MEAN[0]) / DET_STD[0];
-            engine.det_buf[plane + di] = (px[sp + 1] as f32 / 255.0 - DET_MEAN[1]) / DET_STD[1];
-            engine.det_buf[2 * plane + di] = (px[sp] as f32 / 255.0 - DET_MEAN[2]) / DET_STD[2];
+    let src_stride = (frame_w as usize) * 4;
+    let (lut_r, lut_g, lut_b) = (&engine.det_lut[0], &engine.det_lut[1], &engine.det_lut[2]);
+
+    if nw == roi_w as usize && nh == roi_h as usize {
+        for dy in 0..nh {
+            let src_row = (ry0 as usize + dy) * src_stride + (rx0 as usize) * 4;
+            let dst_row = dy * pad_w;
+            for dx in 0..nw {
+                let sp = src_row + dx * 4;
+                let di = dst_row + dx;
+                engine.det_buf[di] = lut_r[px[sp + 2] as usize];
+                engine.det_buf[plane + di] = lut_g[px[sp + 1] as usize];
+                engine.det_buf[2 * plane + di] = lut_b[px[sp] as usize];
+            }
+        }
+    } else {
+        // Box-filter (trung bình vùng) giữ nét mảnh Hán tự tốt hơn hẳn nearest-neighbor khi thu nhỏ.
+        let sx_scale = roi_w as f32 / nw as f32;
+        let sy_scale = roi_h as f32 / nh as f32;
+        for dy in 0..nh {
+            let fy0 = (dy as f32 * sy_scale).floor() as i32;
+            let fy1 = ((dy as f32 + 1.0) * sy_scale).ceil() as i32;
+            let sy0 = (ry0 + fy0).clamp(ry0, ry1 - 1) as usize;
+            let sy1 = (ry0 + fy1.max(fy0 + 1)).clamp(sy0 as i32 + 1, ry1) as usize;
+            let dst_row = dy * pad_w;
+            for dx in 0..nw {
+                let fx0 = (dx as f32 * sx_scale).floor() as i32;
+                let fx1 = ((dx as f32 + 1.0) * sx_scale).ceil() as i32;
+                let sx0 = (rx0 + fx0).clamp(rx0, rx1 - 1) as usize;
+                let sx1 = (rx0 + fx1.max(fx0 + 1)).clamp(sx0 as i32 + 1, rx1) as usize;
+
+                let (mut sr, mut sg, mut sb, mut cnt) = (0u32, 0u32, 0u32, 0u32);
+                for sy in sy0..sy1 {
+                    let row_off = sy * src_stride;
+                    for sx in sx0..sx1 {
+                        let sp = row_off + sx * 4;
+                        sb += px[sp] as u32;
+                        sg += px[sp + 1] as u32;
+                        sr += px[sp + 2] as u32;
+                        cnt += 1;
+                    }
+                }
+                let half = cnt >> 1;
+                let r = ((sr + half) / cnt) as usize;
+                let g = ((sg + half) / cnt) as usize;
+                let b = ((sb + half) / cnt) as usize;
+                let di = dst_row + dx;
+                engine.det_buf[di] = lut_r[r];
+                engine.det_buf[plane + di] = lut_g[g];
+                engine.det_buf[2 * plane + di] = lut_b[b];
+            }
         }
     }
 
@@ -518,15 +865,16 @@ fn detect_boxes(
     let out_h = shape[2] as usize;
     let out_w = shape[3] as usize;
 
-    // Connected components 4 hướng trên bản đồ xác suất (nhanh hơn find_contours + geo::Buffer hàng chục lần).
     engine.visited.resize(out_h * out_w, 0);
     engine.visited.fill(0);
     engine.bfs_queue.clear();
 
     let mut boxes = Vec::new();
-    let (fw, fh) = (w as f32, h as f32);
+    let (fw, fh) = (roi_w as f32, roi_h as f32);
     let scale_x = scale;
-    let scale_y = nh as f32 / h as f32;
+    let scale_y = nh as f32 / fh;
+    let off_x = rx0 as f32;
+    let off_y = ry0 as f32;
 
     for y in 0..nh.min(out_h) {
         let row = y * out_w;
@@ -591,14 +939,13 @@ fn detect_boxes(
                 continue;
             }
 
-            // Mở rộng vùng chữ (unclip DBNet)
             let d = (bw * bh * 1.6) / (2.0 * (bw + bh));
             let pad_x = d;
             let pad_y = d * 0.85;
-            let l = (((min_x as f32 - pad_x) / scale_x)).clamp(0.0, fw);
-            let t = (((min_y as f32 - pad_y) / scale_y)).clamp(0.0, fh);
-            let rr = (((max_x as f32 + 1.0 + pad_x) / scale_x)).clamp(0.0, fw);
-            let b = (((max_y as f32 + 1.0 + pad_y) / scale_y)).clamp(0.0, fh);
+            let l = ((min_x as f32 - pad_x) / scale_x).clamp(0.0, fw) + off_x;
+            let t = ((min_y as f32 - pad_y) / scale_y).clamp(0.0, fh) + off_y;
+            let rr = ((max_x as f32 + 1.0 + pad_x) / scale_x).clamp(0.0, fw) + off_x;
+            let b = ((max_y as f32 + 1.0 + pad_y) / scale_y).clamp(0.0, fh) + off_y;
 
             if rr - l < 4.0 || b - t < opts.min_box_h {
                 continue;
@@ -616,69 +963,98 @@ fn detect_boxes(
     Ok(boxes)
 }
 
-fn recognize_crop(
+fn recognize_batch_slice(
     engine: &mut OcrEngine,
     px: &[u8],
     w: i32,
     h: i32,
-    x0: i32,
-    y0: i32,
-    x1: i32,
-    y1: i32,
-) -> std::result::Result<(String, f32), String> {
-    let cw = (x1 - x0).max(1) as f32;
-    let ch = (y1 - y0).max(1) as f32;
-    let rec_w = ((REC_H as f32 * cw / ch).ceil() as usize).clamp(16, 1024);
-    let plane = REC_H * rec_w;
-    engine.rec_buf.resize(3 * plane, 0.0);
+    batch: &[PendingRec],
+    bucket_w: usize,
+) -> std::result::Result<Vec<(String, f32)>, String> {
+    let bsz = batch.len();
+    let plane = REC_H * bucket_w;
+    let item_floats = 3 * plane;
+    engine.rec_buf.resize(bsz * item_floats, 0.0);
 
     let stride = (w as usize) * 4;
-    let sx_scale = cw / rec_w as f32;
-    let sy_scale = ch / REC_H as f32;
+    let rec_lut = &engine.rec_lut;
 
-    // Lấy mẫu song tuyến trực tiếp từ BGRA gốc -> NCHW chuẩn hóa [-1, 1] không cần tạo RgbImage trung gian.
-    for dy in 0..REC_H {
-        let fy = (y0 as f32 + (dy as f32 + 0.5) * sy_scale - 0.5)
-            .clamp(y0 as f32, (y1 - 1).min(h - 1) as f32);
-        let y_lo = (fy.floor() as i32).clamp(0, h - 1) as usize;
-        let y_hi = (y_lo + 1).min((h - 1) as usize);
-        let wy = fy - y_lo as f32;
-        let wy0 = 1.0 - wy;
+    for (bi, item) in batch.iter().enumerate() {
+        let base_item = bi * item_floats;
+        let rw = item.raw_w.min(bucket_w);
+        if bucket_w > rw {
+            for c in 0..3 {
+                let cbase = base_item + c * plane;
+                for dy in 0..REC_H {
+                    let row = cbase + dy * bucket_w;
+                    engine.rec_buf[row + rw..row + bucket_w].fill(0.0);
+                }
+            }
+        }
 
-        let row0 = y_lo * stride;
-        let row1 = y_hi * stride;
-        let dst_row = dy * rec_w;
+        let cw = (item.x1 - item.x0).max(1) as f32;
+        let ch = (item.y1 - item.y0).max(1) as f32;
+        let sx_scale = cw / rw as f32;
+        let sy_scale = ch / REC_H as f32;
 
-        for dx in 0..rec_w {
-            let fx = (x0 as f32 + (dx as f32 + 0.5) * sx_scale - 0.5)
-                .clamp(x0 as f32, (x1 - 1).min(w - 1) as f32);
-            let x_lo = (fx.floor() as i32).clamp(0, w - 1) as usize;
-            let x_hi = (x_lo + 1).min((w - 1) as usize);
-            let wx = fx - x_lo as f32;
-            let wx0 = 1.0 - wx;
+        for dy in 0..REC_H {
+            let fy = (item.y0 as f32 + (dy as f32 + 0.5) * sy_scale - 0.5)
+                .clamp(item.y0 as f32, (item.y1 - 1).min(h - 1) as f32);
+            let y_lo = (fy.floor() as i32).clamp(0, h - 1) as usize;
+            let y_hi = (y_lo + 1).min((h - 1) as usize);
+            let wy = fy - y_lo as f32;
+            let wy0 = 1.0 - wy;
 
-            let p00 = row0 + x_lo * 4;
-            let p10 = row0 + x_hi * 4;
-            let p01 = row1 + x_lo * 4;
-            let p11 = row1 + x_hi * 4;
+            let row0 = y_lo * stride;
+            let row1 = y_hi * stride;
+            let dst_row = dy * bucket_w;
 
-            let w00 = wy0 * wx0;
-            let w10 = wy0 * wx;
-            let w01 = wy * wx0;
-            let w11 = wy * wx;
+            for dx in 0..rw {
+                let fx = (item.x0 as f32 + (dx as f32 + 0.5) * sx_scale - 0.5)
+                    .clamp(item.x0 as f32, (item.x1 - 1).min(w - 1) as f32);
+                let x_lo = (fx.floor() as i32).clamp(0, w - 1) as usize;
+                let x_hi = (x_lo + 1).min((w - 1) as usize);
+                let wx = fx - x_lo as f32;
+                let wx0 = 1.0 - wx;
 
-            let r = px[p00 + 2] as f32 * w00 + px[p10 + 2] as f32 * w10 + px[p01 + 2] as f32 * w01 + px[p11 + 2] as f32 * w11;
-            let g = px[p00 + 1] as f32 * w00 + px[p10 + 1] as f32 * w10 + px[p01 + 1] as f32 * w01 + px[p11 + 1] as f32 * w11;
-            let b = px[p00] as f32 * w00 + px[p10] as f32 * w10 + px[p01] as f32 * w01 + px[p11] as f32 * w11;
+                let p00 = row0 + x_lo * 4;
+                let p10 = row0 + x_hi * 4;
+                let p01 = row1 + x_lo * 4;
+                let p11 = row1 + x_hi * 4;
 
-            let di = dst_row + dx;
-            engine.rec_buf[di] = (r / 255.0 - 0.5) * 2.0;
-            engine.rec_buf[plane + di] = (g / 255.0 - 0.5) * 2.0;
-            engine.rec_buf[2 * plane + di] = (b / 255.0 - 0.5) * 2.0;
+                let w00 = wy0 * wx0;
+                let w10 = wy0 * wx;
+                let w01 = wy * wx0;
+                let w11 = wy * wx;
+
+                let r = (px[p00 + 2] as f32 * w00
+                    + px[p10 + 2] as f32 * w10
+                    + px[p01 + 2] as f32 * w01
+                    + px[p11 + 2] as f32 * w11)
+                    .round()
+                    .clamp(0.0, 255.0) as usize;
+                let g = (px[p00 + 1] as f32 * w00
+                    + px[p10 + 1] as f32 * w10
+                    + px[p01 + 1] as f32 * w01
+                    + px[p11 + 1] as f32 * w11)
+                    .round()
+                    .clamp(0.0, 255.0) as usize;
+                let b = (px[p00] as f32 * w00
+                    + px[p10] as f32 * w10
+                    + px[p01] as f32 * w01
+                    + px[p11] as f32 * w11)
+                    .round()
+                    .clamp(0.0, 255.0) as usize;
+
+                let di = base_item + dst_row + dx;
+                engine.rec_buf[di] = rec_lut[r];
+                engine.rec_buf[plane + di] = rec_lut[g];
+                engine.rec_buf[2 * plane + di] = rec_lut[b];
+            }
         }
     }
 
-    let input_tensor = TensorRef::from_array_view(([1usize, 3, REC_H, rec_w], &engine.rec_buf[..]))
+    let input_tensor = TensorRef::from_array_view(([bsz, 3, REC_H, bucket_w], &engine.rec_buf[..]))
         .map_err(|e| e.to_string())?;
     let outputs = engine
         .rec_session
@@ -690,15 +1066,27 @@ fn recognize_crop(
     if shape.len() < 3 {
         return Err("shape đầu ra rec không hợp lệ".into());
     }
-    Ok(ctc_decode_slice(slice, shape[1] as usize, shape[2] as usize, &engine.keys))
+    let timesteps = shape[1] as usize;
+    let num_classes = shape[2] as usize;
+    let per_item = timesteps * num_classes;
+
+    let mut out = Vec::with_capacity(bsz);
+    for bi in 0..bsz {
+        let off = bi * per_item;
+        if off + per_item <= slice.len() {
+            out.push(ctc_decode_table(&slice[off..off + per_item], timesteps, num_classes, &engine.keys));
+        } else {
+            out.push((String::new(), 0.0));
+        }
+    }
+    Ok(out)
 }
 
-/// Giải mã CTC trực tiếp trên slice đầu ra (zero-copy).
-pub fn ctc_decode_slice(
+fn ctc_decode_table(
     probs: &[f32],
     timesteps: usize,
     num_classes: usize,
-    keys: &[String],
+    keys: &DictTable,
 ) -> (String, f32) {
     let mut text = String::new();
     let mut prev = 0usize;
@@ -730,6 +1118,18 @@ pub fn ctc_decode_slice(
     }
     let score = if count == 0 { 0.0 } else { sum_prob / count as f32 };
     (text, score)
+}
+
+/// Giải mã CTC trực tiếp trên slice đầu ra (zero-copy).
+#[cfg(test)]
+pub fn ctc_decode_slice(
+    probs: &[f32],
+    timesteps: usize,
+    num_classes: usize,
+    keys: &[String],
+) -> (String, f32) {
+    let tbl = DictTable::from_slice(keys);
+    ctc_decode_table(probs, timesteps, num_classes, &tbl)
 }
 
 fn merge(a: Para, b: Para) -> Para {

@@ -25,11 +25,20 @@ PHÍM TẮT
 
 KHAY HỆ THỐNG (chuột phải biểu tượng chữ V gần đồng hồ Windows)
   - Chế độ quét: Toàn màn hình (Mặc định) / Theo cửa sổ game đang mở / Vùng tự chọn (F8)
-  - Giao diện: Thủy mặc Kim (mặc định) / Tối tối giản / Đen đặc
+  - Chế độ hiển thị: Đè tại chỗ (Mặc định) / Thanh phụ đề rời (An toàn ACE tối đa khi PvP)
+  - Nguồn chụp: Tự động (WGC -> DXGI -> GDI) / WGC (An toàn ACE, hỗ trợ HDR) / DXGI / BitBlt
+  - Giao diện: Thủy mặc Kim (mặc định, màu đục phẳng) / Tối tối giản / Đen đặc
   - Độ mờ nền: 100% (màu đục phẳng - mặc định) / 90% / 78%
   - Phông chữ (nhúng sẵn Be Vietnam Pro, hoặc đặt font.ttf cạnh DichGame.exe) & cỡ chữ
-  - Nguồn dịch: Tự động (Google gtx -> Google clients5 -> MyMemory) / Chỉ Google / Chỉ MyMemory
-  - Mở nhanh thuat_ngu.txt hoặc xóa cache.tsv
+  - Nguồn dịch: Tự động (Google gtx -> Google clients5 -> MyMemory) / Chỉ Google / Chỉ MyMemory / LLM API (Gemini, DeepSeek, Ollama)
+  - Mở nhanh thuat_ngu.txt, cau_hinh.ini hoặc xóa cache.tsv
+
+DÙNG LLM API KIẾM HIỆP CHUẨN HÁN-VIỆT (tùy chọn trong cau_hinh.ini)
+  Đặt "Nguồn dịch -> LLM API" ở khay hệ thống rồi điền 3 dòng vào cau_hinh.ini:
+    llm_url=https://generativelanguage.googleapis.com/v1beta/openai
+    llm_model=gemini-2.5-flash-lite
+    llm_api_key=YOUR_KEY  (hoặc đặt biến môi trường DICHGAME_LLM_API_KEY)
+  Hỗ trợ mọi API tương thích OpenAI (Gemini Flash-Lite, DeepSeek, Ollama cục bộ).
 
 THUẬT NGỮ: thuat_ngu.txt (sửa khi đang chơi là có hiệu lực ngay)
   - Khớp nguyên cụm UI (0ms, không gọi mạng):  中文==Tiếng Việt

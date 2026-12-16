@@ -10,17 +10,12 @@ và vẫn chạy được sau mỗi lần game cập nhật.
 ## Tính năng
 
 - **Tự động dịch toàn màn hình ngay khi mở app + phím `F7` chống lag combat**: mặc định quét toàn bộ màn hình chứa game mà không cần kéo chuột chọn vùng. Khi vào đánh boss/PvP, nhấn **`F7`** để tắt nhanh chế độ toàn màn hình (chuyển về vùng phụ đề đã chọn hoặc tạm nghỉ cho nhẹ máy), nhấn lại **`F7`** để bật toàn màn hình xem menu/chiêu thức. Hỗ trợ thêm chế độ **Theo cửa sổ game đang mở** trong menu khay hệ thống.
+- **Chụp màn hình WGC / DXGI & Tone-mapping HDR (an toàn ACE)**: tự động ưu tiên **Windows Graphics Capture (WGC)** theo cửa sổ game (bỏ qua overlay tự nhiên, **tắt `WDA_EXCLUDEFROMCAPTURE`** để giảm rủi ro bị Tencent ACE gắn cờ), dự phòng **DXGI Desktop Duplication** (`GetFrameDirtyRects` + `CopySubresourceRegion`) và **GDI BitBlt**; hỗ trợ tự nhận **Windows HDR** (`FP16 -> sRGB`) chống cháy trắng chữ phụ đề.
+- **Kết xuất DirectComposition (`WS_EX_NOREDIRECTIONBITMAP`) & Thanh phụ đề rời**: mặc định vẽ qua DXGI Flip SwapChain (không tốn CPU/DWM khi chữ đứng yên, giữ nhịp khung hình game DX12) với tùy chọn **Thanh phụ đề rời (`DetachedBar`)** cực gọn ở đáy màn hình để đánh PvP rank yên tâm hơn với ACE.
+- **Lưới ô thông minh 16×9 & OCR theo lô không chặn mạng**: chia màn hình thành lưới ô chống rung TAA/dither, chỉ nhận dạng vùng chữ đổi mới (ưu tiên giữ phụ đề đáy màn hình), gom **nhận dạng theo lô `rec.onnx`** với bộ nhớ `.opt.onnx` khởi động nhanh; tách riêng **luồng OCR** và **luồng dịch** để câu đã có thuật ngữ/cache hiện ra tức thì ở **0 ms**.
 - **Giao diện overlay phẳng, màu đục rõ nét, chuẩn tiếng Việt**: thẻ màu đục phẳng (không gradient, không đổ bóng mờ), viền sắc nét và **nhúng sẵn phông chữ `Be Vietnam Pro`** tối ưu dấu tiếng Việt (hỗ trợ đặt thêm `font.ttf` tùy ý cạnh `DichGame.exe`).
-- **Tùy chỉnh trực tiếp qua Khay hệ thống (System Tray)**: chuột phải biểu tượng ở góc dưới phải màn hình để đổi chế độ quét, giao diện (*Thủy mặc Kim* / *Tối tối giản* / *Đen đặc*), độ mờ (100% đục / 90% / 78%), phông chữ, cỡ chữ, nguồn dịch, mở bảng thuật ngữ hoặc xóa cache.
-- **Tự nhớ cấu hình (`cau_hinh.ini`)**: vùng quét và thiết lập giao diện được lưu lại tự động cho lần mở sau.
-- **Dịch đè thông minh & không tràn**: tự co cỡ chữ cho vừa chữ gốc, nút ngắn giữ khung gọn gàng không đè nút bên cạnh, tự kẹp trong màn hình và tránh chồng đè giữa các dòng menu.
-- **Bấm xuyên qua**: khung dịch không chặn chuột, bạn vẫn bấm vào game bình thường.
-- **OCR chữ Trung chính xác**: PaddleOCR PP-OCRv5 chạy offline trên CPU, nhận dạng cả dòng một lần. Từ điển 18.000 chữ, đọc được cả chữ hiếm hay gặp trong game như 炁, 醮, 箓.
-- **Bảng thuật ngữ 2 tầng (`thuat_ngu.txt`)**:
-  - `中文==Tiếng Việt`: khớp nguyên cụm UI/menu/chiến đấu tức thì trong 0ms không cần gọi mạng.
-  - `中文=Tiếng Việt`: tên nhân vật, chiêu thức, môn phái (tự chèn khoảng trắng bảo vệ mã giữ chỗ và chuẩn hóa dấu câu tiếng Việt). Sửa file khi đang chơi là có hiệu lực ngay.
-- **Dịch bền bỉ 3 tầng (hỗ trợ proxy tự động)**: gửi Google Translate `gtx` bằng `POST` (gộp tới 800 ký tự, không lỗi tràn URL với đoạn mô tả dài), tự động chuyển sang Google `clients5` POST và `MyMemory` nếu bị chặn 429/403 hoặc lỗi mạng, đồng thời tự nhận proxy `HTTP_PROXY`/`HTTPS_PROXY` từ biến môi trường.
-- **Chống nháy**: chỉ OCR khi chữ trên màn hình thay đổi, lọc nhiễu cân xứng và chống chớp tắt khi hiệu ứng chiêu thức lướt qua 1 khung hình.
+- **Tùy chỉnh trực tiếp qua Khay hệ thống (System Tray)**: chuột phải biểu tượng ở góc dưới phải màn hình để đổi chế độ quét, chế độ hiển thị (*Đè tại chỗ* / *Thanh phụ đề rời*), nguồn chụp (*Tự động* / *WGC* / *DXGI* / *BitBlt*), giao diện, độ mờ (100% đục / 90% / 78%), phông chữ, cỡ chữ, nguồn dịch (**Google / MyMemory / LLM API**), mở `thuat_ngu.txt`, `cau_hinh.ini` hoặc xóa cache.
+- **Thuật ngữ Aho-Corasick `O(N)` & Tùy chọn LLM kiếm hiệp (`Gemini` / `DeepSeek` / `Ollama`)**: dùng bộ khớp `LeftmostLongest` khớp chính xác cụm dài trước cụm ngắn (vd `异人之下` trước `异人`), hỗ trợ trỏ tới bất kỳ endpoint tương thích OpenAI nào trong `cau_hinh.ini` để dịch mượt văn phong Hán–Việt (có gửi kèm thuật ngữ khớp trong câu).
 
 ## Tải về và cài đặt
 
@@ -73,12 +68,13 @@ Hướng dẫn ngắn dạng văn bản: [HUONG_DAN.txt](HUONG_DAN.txt).
 
 | Đường dẫn | Nội dung |
 |---|---|
-| `rust/src/main.rs` | Điểm vào, khóa chạy đơn bản, vòng lặp worker, chọn vùng kéo chuột chống nháy |
-| `rust/src/config.rs` | Lưu/nạp `cau_hinh.ini` và kiểm tra vùng chọn hợp lệ |
-| `rust/src/glossary.rs` | Bảng thuật ngữ 2 tầng (`==` / `=`), bảo vệ mã `ZXnX`, hậu xử lý tiếng Việt |
-| `rust/src/translate.rs` | Cache `cache.tsv`, bộ dịch 3 tầng Google POST + `clients5` + MyMemory |
-| `rust/src/ocr.rs` | Chụp màn hình `BitBlt`, FNV-1a hash, PaddleOCR PP-OCRv5, gom dòng/cụm |
-| `rust/src/render.rs` | Font nhúng `Be Vietnam Pro`, bộ kết xuất thẻ màu đục phẳng 32-bit (`UpdateLayeredWindow`) |
+| `rust/src/main.rs` | Điểm vào, 2 luồng tách biệt (`ocr_worker` + `translate_worker`), kéo vùng chọn |
+| `rust/src/capture.rs` | Chụp WGC (`HWND`/Monitor), DXGI (`DirtyRects` + ROI), HDR FP16 tone-map, `BitBlt` |
+| `rust/src/config.rs` | Lưu/nạp `cau_hinh.ini` (chế độ quét, nguồn chụp, hiển thị rời, LLM BYOK) |
+| `rust/src/glossary.rs` | Aho-Corasick `LeftmostLongest` $O(N)$, bảo vệ mã `ZXnX`, hậu xử lý tiếng Việt |
+| `rust/src/translate.rs` | Cache `cache.tsv`, bộ dịch Google/MyMemory có backoff + LLM API tương thích OpenAI |
+| `rust/src/ocr.rs` | Lưới ô 16×9, box-filter + LUT, PaddleOCR PP-OCRv5 theo lô & `.opt.onnx` cache |
+| `rust/src/render.rs` | DirectComposition SwapChain + DIB cache, `FontCache`, thẻ màu đục phẳng, `DetachedBar` |
 | `rust/src/tray.rs` | Biểu tượng & menu chuột phải ở khay hệ thống |
 | `rust/assets/` | Font `BeVietnamPro-SemiBold.ttf` (giấy phép OFL trong `licenses/`) |
 | `thuat_ngu.txt` | Bảng thuật ngữ nhân vật, chiêu thức và giao diện *The Hidden One* |

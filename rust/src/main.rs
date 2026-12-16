@@ -2,6 +2,7 @@
 //! F7: bật/tắt toàn màn hình (tránh lag combat)   F8: chọn vùng chữ   F9: tạm dừng   F10: thoát
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod capture;
 mod config;
 mod glossary;
 mod ocr;
@@ -10,10 +11,11 @@ mod translate;
 mod tray;
 
 use std::{
+    cell::RefCell,
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicBool, AtomicIsize, AtomicU64, Ordering::Relaxed},
-        Mutex,
+        Condvar, Mutex,
     },
     thread,
     time::{Duration, Instant},
@@ -35,29 +37,32 @@ use windows::{
     },
 };
 
+use capture::{foreground_capture_hwnd, foreground_monitor_rect, foreground_window_bounds, ScreenCapturer};
 use config::{
-    is_region_valid_in, virtual_screen_rect, CaptureMode, Config, FontChoice, Theme,
-    TranslateEngine,
+    is_region_valid_in, virtual_screen_rect, CaptureBackend, CaptureMode, Config, FontChoice,
+    OverlayMode, RenderBackend, Theme, TranslateEngine,
 };
 use ocr::{
-    foreground_client_rect, foreground_monitor_rect, hash_frame_strided, is_cjk, lev, make_engine,
-    ocr_with_cache, LineRecCache, OcrOpts, ScreenCapturer,
+    hash_frame_strided, is_cjk, lev, make_engine, ocr_with_tiles, LineRecCache, OcrOpts,
+    TileGridTracker,
 };
-use render::{paint_overlay, register_fonts, Item, ItemKind, STATUS_PX};
-use translate::Translator;
+use render::{probe_dcomp_supported, register_fonts, Item, ItemKind, OverlayRenderer, STATUS_PX};
+use translate::{LinePlan, LlmConfig, MissEntry, NetTranslateClient, Translator};
 use tray::{
-    open_file_in_shell, show_context_menu, TrayIcon, ID_CLEAR_CACHE, ID_ENG_AUTO, ID_ENG_GOOGLE,
-    ID_ENG_MYMEMORY, ID_FONT_ARIAL, ID_FONT_BVP, ID_FONT_SEGOE, ID_FONT_TAHOMA,
-    ID_MODE_ACTIVE_WIN, ID_MODE_FULLSCREEN, ID_MODE_REGION, ID_OPACITY_72, ID_OPACITY_88,
-    ID_OPACITY_97, ID_OPEN_GLOSS, ID_PAUSE, ID_QUIT, ID_SCALE_LARGE, ID_SCALE_MED, ID_SCALE_SMALL,
-    ID_SELECT, ID_THEME_DARK_MIN, ID_THEME_INK_GOLD, ID_THEME_SOLID_DARK, ID_TOGGLE_FS, WM_TRAY,
+    open_file_in_shell, show_context_menu, TrayIcon, ID_CAP_AUTO, ID_CAP_BITBLT, ID_CAP_DXGI,
+    ID_CAP_WGC, ID_CLEAR_CACHE, ID_ENG_AUTO, ID_ENG_GOOGLE, ID_ENG_LLM, ID_ENG_MYMEMORY,
+    ID_FONT_ARIAL, ID_FONT_BVP, ID_FONT_SEGOE, ID_FONT_TAHOMA, ID_MODE_ACTIVE_WIN,
+    ID_MODE_FULLSCREEN, ID_MODE_REGION, ID_OPACITY_72, ID_OPACITY_88, ID_OPACITY_97,
+    ID_OPEN_CONFIG, ID_OPEN_GLOSS, ID_OVERLAY_BAR, ID_OVERLAY_INLINE, ID_PAUSE, ID_QUIT,
+    ID_SCALE_LARGE, ID_SCALE_MED, ID_SCALE_SMALL, ID_SELECT, ID_THEME_DARK_MIN, ID_THEME_INK_GOLD,
+    ID_THEME_SOLID_DARK, ID_TOGGLE_FS, WM_TRAY,
 };
 
 const POLL_REGION: Duration = Duration::from_millis(140);
-const POLL_FULL_IDLE: Duration = Duration::from_millis(380);
-const POLL_FULL_COMBAT: Duration = Duration::from_millis(650);
-const FORCE_REGION: Duration = Duration::from_millis(550);
-const FORCE_FULL_COMBAT: Duration = Duration::from_millis(1800);
+const POLL_FULL_IDLE: Duration = Duration::from_millis(340);
+const POLL_FULL_COMBAT: Duration = Duration::from_millis(620);
+const FORCE_REGION: Duration = Duration::from_millis(520);
+const FORCE_FULL_COMBAT: Duration = Duration::from_millis(1500);
 const TOAST_TTL: Duration = Duration::from_secs(4);
 const RETRY: Duration = Duration::from_secs(5);
 const WM_ITEMS: u32 = WM_APP + 1;
@@ -67,16 +72,44 @@ const HK_QUIT: i32 = 3;
 const HK_FULLSCREEN: i32 = 4;
 const HINT: &str = "F7: bật/tắt toàn màn hình · F8: chọn vùng · F9: tạm dừng · F10: thoát";
 
+struct TranslateJob {
+    gen: u64,
+    frame_rect: RECT,
+    paras: Vec<ocr::Para>,
+    plan: Vec<LinePlan>,
+    misses: Vec<MissEntry>,
+    engine: TranslateEngine,
+    llm: LlmConfig,
+    matched_glossary: Vec<(String, String)>,
+}
+
 static CONFIG: Mutex<Option<Config>> = Mutex::new(None);
 static ITEMS: Mutex<Vec<Item>> = Mutex::new(Vec::new());
 static DRAG: Mutex<Option<(POINT, POINT)>> = Mutex::new(None);
 static STATUS_INFO_AT: Mutex<Option<Instant>> = Mutex::new(None);
+static SHARED_TR: Mutex<Option<Translator>> = Mutex::new(None);
+static WAKE_SIG: (Mutex<u64>, Condvar) = (Mutex::new(0), Condvar::new());
+static TRANSLATE_JOB: (Mutex<Option<TranslateJob>>, Condvar) = (Mutex::new(None), Condvar::new());
+
 static PAUSED: AtomicBool = AtomicBool::new(false);
 static CLEAR_CACHE_REQ: AtomicBool = AtomicBool::new(false);
+static RETRY_TRANSLATE: AtomicBool = AtomicBool::new(false);
+static CAPTURE_EXCLUDES_OVERLAY: AtomicBool = AtomicBool::new(false);
+static OVERLAY_USES_NOREDIR: AtomicBool = AtomicBool::new(false);
 static OVERLAY: AtomicIsize = AtomicIsize::new(0);
 static SELECT: AtomicIsize = AtomicIsize::new(0);
 static GEN: AtomicU64 = AtomicU64::new(0);
 static TRAY: Mutex<Option<TrayPtr>> = Mutex::new(None);
+
+thread_local! {
+    static RENDERER: RefCell<OverlayRenderer> = RefCell::new(OverlayRenderer::new());
+}
+
+fn notify_workers() {
+    let mut seq = WAKE_SIG.0.lock().unwrap();
+    *seq = seq.wrapping_add(1);
+    WAKE_SIG.1.notify_all();
+}
 
 struct TrayPtr(TrayIcon);
 unsafe impl Send for TrayPtr {}
@@ -180,6 +213,8 @@ fn main() -> Result<()> {
         let cfg = Config::load(&dir);
         let start_mode = cfg.mode;
         let has_saved_region = cfg.region.is_some();
+        let want_dcomp = cfg.render_backend == RenderBackend::DirectComposition && probe_dcomp_supported();
+        OVERLAY_USES_NOREDIR.store(want_dcomp, Relaxed);
         *CONFIG.lock().unwrap() = Some(cfg);
 
         let inst: HINSTANCE = GetModuleHandleW(None)?.into();
@@ -200,9 +235,13 @@ fn main() -> Result<()> {
             ..Default::default()
         });
 
-        // Cửa sổ phân lớp 32-bit alpha (UpdateLayeredWindow) và bấm xuyên qua.
+        let ex_style = if want_dcomp {
+            WS_EX_NOREDIRECTIONBITMAP | WS_EX_TRANSPARENT | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE
+        } else {
+            WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE
+        };
         let ov = CreateWindowExW(
-            WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+            ex_style,
             w!("DichOverlay"),
             w!("The Hidden One - Việt hóa"),
             WS_POPUP,
@@ -215,7 +254,6 @@ fn main() -> Result<()> {
             Some(inst),
             None,
         )?;
-        let _ = SetWindowDisplayAffinity(ov, WDA_EXCLUDEFROMCAPTURE);
         OVERLAY.store(ov.0 as isize, Relaxed);
         *TRAY.lock().unwrap() = Some(TrayPtr(TrayIcon::new(ov)));
 
@@ -254,7 +292,7 @@ fn main() -> Result<()> {
             set_status(msg, ItemKind::StatusInfo);
         }
 
-        thread::spawn(worker);
+        thread::spawn(ocr_worker);
 
         let mut msg = MSG::default();
         while GetMessageW(&mut msg, None, 0, 0).0 > 0 {
@@ -271,6 +309,7 @@ fn toggle_pause() {
     let p = !PAUSED.load(Relaxed);
     PAUSED.store(p, Relaxed);
     GEN.fetch_add(1, Relaxed);
+    notify_workers();
     if p {
         set_status("Tạm dừng · Nhấn F9 để tiếp tục", ItemKind::StatusPaused);
     } else {
@@ -292,6 +331,7 @@ fn toggle_fullscreen() {
         if cfg.region.is_some() {
             update_config(|c| c.mode = CaptureMode::Region);
             GEN.fetch_add(1, Relaxed);
+            notify_workers();
             set_status(
                 "Đã tắt toàn màn hình -> dùng vùng chọn (nhẹ cho combat) · F7 bật lại",
                 ItemKind::StatusInfo,
@@ -299,6 +339,7 @@ fn toggle_fullscreen() {
         } else {
             PAUSED.store(true, Relaxed);
             GEN.fetch_add(1, Relaxed);
+            notify_workers();
             set_status(
                 "Đã tắt dịch toàn màn hình (chống lag combat) · F7 bật lại",
                 ItemKind::StatusPaused,
@@ -309,6 +350,7 @@ fn toggle_fullscreen() {
         update_config(|c| c.mode = target);
         PAUSED.store(false, Relaxed);
         GEN.fetch_add(1, Relaxed);
+        notify_workers();
         set_status(
             "Đã bật dịch toàn màn hình · F7 tắt nhanh khi vào combat",
             ItemKind::StatusInfo,
@@ -333,6 +375,7 @@ fn switch_mode(mode: CaptureMode) {
     });
     PAUSED.store(false, Relaxed);
     GEN.fetch_add(1, Relaxed);
+    notify_workers();
     let msg = match mode {
         CaptureMode::FullScreen => "Chế độ: Toàn màn hình · F7 tắt khi combat",
         CaptureMode::ActiveWindow => "Chế độ: Theo cửa sổ game · F7 tắt khi combat",
@@ -348,6 +391,34 @@ unsafe fn handle_tray_command(h: HWND, cmd: u32) {
         ID_MODE_FULLSCREEN => switch_mode(CaptureMode::FullScreen),
         ID_MODE_ACTIVE_WIN => switch_mode(CaptureMode::ActiveWindow),
         ID_MODE_REGION => switch_mode(CaptureMode::Region),
+        ID_OVERLAY_INLINE => {
+            update_config(|c| c.overlay_mode = OverlayMode::Inline);
+            repaint = true;
+        }
+        ID_OVERLAY_BAR => {
+            update_config(|c| c.overlay_mode = OverlayMode::DetachedBar);
+            repaint = true;
+        }
+        ID_CAP_AUTO => {
+            update_config(|c| c.capture_backend = CaptureBackend::Auto);
+            GEN.fetch_add(1, Relaxed);
+            notify_workers();
+        }
+        ID_CAP_WGC => {
+            update_config(|c| c.capture_backend = CaptureBackend::Wgc);
+            GEN.fetch_add(1, Relaxed);
+            notify_workers();
+        }
+        ID_CAP_DXGI => {
+            update_config(|c| c.capture_backend = CaptureBackend::Dxgi);
+            GEN.fetch_add(1, Relaxed);
+            notify_workers();
+        }
+        ID_CAP_BITBLT => {
+            update_config(|c| c.capture_backend = CaptureBackend::BitBlt);
+            GEN.fetch_add(1, Relaxed);
+            notify_workers();
+        }
         ID_SELECT if SELECT.load(Relaxed) == 0 => open_select(),
         ID_PAUSE => toggle_pause(),
         ID_THEME_INK_GOLD => {
@@ -405,19 +476,35 @@ unsafe fn handle_tray_command(h: HWND, cmd: u32) {
         ID_ENG_AUTO => {
             update_config(|c| c.engine = TranslateEngine::Auto);
             GEN.fetch_add(1, Relaxed);
+            notify_workers();
         }
         ID_ENG_GOOGLE => {
             update_config(|c| c.engine = TranslateEngine::GoogleOnly);
             GEN.fetch_add(1, Relaxed);
+            notify_workers();
         }
         ID_ENG_MYMEMORY => {
             update_config(|c| c.engine = TranslateEngine::MyMemoryOnly);
             GEN.fetch_add(1, Relaxed);
+            notify_workers();
+        }
+        ID_ENG_LLM => {
+            update_config(|c| c.engine = TranslateEngine::LlmApi);
+            GEN.fetch_add(1, Relaxed);
+            notify_workers();
         }
         ID_OPEN_GLOSS => open_file_in_shell(&exe_dir().join("thuat_ngu.txt")),
+        ID_OPEN_CONFIG => {
+            let p = exe_dir().join(config::CONFIG_FILE);
+            if !p.exists() {
+                current_config().save(&exe_dir());
+            }
+            open_file_in_shell(&p);
+        }
         ID_CLEAR_CACHE => {
             CLEAR_CACHE_REQ.store(true, Relaxed);
             GEN.fetch_add(1, Relaxed);
+            notify_workers();
         }
         ID_QUIT => PostQuitMessage(0),
         _ => {}
@@ -433,7 +520,9 @@ extern "system" fn overlay_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRES
             WM_ITEMS => {
                 let items = ITEMS.lock().unwrap().clone();
                 let cfg = current_config();
-                paint_overlay(h, &items, &cfg);
+                let noredir = OVERLAY_USES_NOREDIR.load(Relaxed);
+                let cap_excl = CAPTURE_EXCLUDES_OVERLAY.load(Relaxed);
+                RENDERER.with(|r| r.borrow_mut().paint(h, &items, &cfg, noredir, cap_excl));
                 LRESULT(0)
             }
             WM_HOTKEY => {
@@ -467,6 +556,9 @@ extern "system" fn overlay_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRES
                 if let Some(mut tray) = TRAY.lock().unwrap().take() {
                     tray.0.remove();
                 }
+                RENDERER.with(|r| {
+                    *r.borrow_mut() = OverlayRenderer::new();
+                });
                 PostQuitMessage(0);
                 LRESULT(0)
             }
@@ -543,6 +635,7 @@ extern "system" fn select_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
                         });
                         PAUSED.store(false, Relaxed);
                         GEN.fetch_add(1, Relaxed);
+                        notify_workers();
                         set_status("", ItemKind::StatusInfo);
                     }
                 }
@@ -682,10 +775,79 @@ fn same_items_rendered(a: &[Item], b: &[Item]) -> bool {
         })
 }
 
-fn worker() {
+fn make_translation_items(
+    paras: &[ocr::Para],
+    vi: Vec<Option<String>>,
+    frame_rect: RECT,
+) -> Vec<Item> {
+    paras
+        .iter()
+        .zip(vi)
+        .filter_map(|(p, v)| {
+            v.map(|text| Item {
+                rect: RECT {
+                    left: frame_rect.left + p.l as i32,
+                    top: frame_rect.top + p.t as i32,
+                    right: frame_rect.left + p.r.ceil() as i32,
+                    bottom: frame_rect.top + p.b.ceil() as i32,
+                },
+                line_h: p.h as i32,
+                text,
+                kind: ItemKind::Translation,
+            })
+        })
+        .collect()
+}
+
+fn translate_worker() {
     unsafe {
         let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
     }
+    let mut net = NetTranslateClient::new();
+    loop {
+        let job = {
+            let (lock, cv) = &TRANSLATE_JOB;
+            let mut guard = lock.lock().unwrap();
+            while guard.is_none() {
+                guard = cv.wait(guard).unwrap();
+            }
+            guard.take().unwrap()
+        };
+
+        if job.gen != GEN.load(Relaxed) || PAUSED.load(Relaxed) {
+            continue;
+        }
+
+        let keys: Vec<String> = job.misses.iter().map(|m| m.key.clone()).collect();
+        let (done, ferr) =
+            net.fetch_all(&keys, job.engine, &job.llm, &job.matched_glossary);
+        let err_msg = ferr.unwrap_or_default();
+
+        if job.gen != GEN.load(Relaxed) || PAUSED.load(Relaxed) {
+            continue;
+        }
+
+        let (vi_vec, ok) = {
+            let mut guard = SHARED_TR.lock().unwrap();
+            let Some(tr) = guard.as_mut() else { continue };
+            tr.store_batch(&done);
+            tr.apply_resolved(&job.plan, &err_msg)
+        };
+
+        if job.gen != GEN.load(Relaxed) || PAUSED.load(Relaxed) {
+            continue;
+        }
+        if !ok {
+            RETRY_TRANSLATE.store(true, Relaxed);
+        }
+
+        let opts: Vec<Option<String>> = vi_vec.into_iter().map(Some).collect();
+        let new_items = make_translation_items(&job.paras, opts, job.frame_rect);
+        set_items(new_items);
+    }
+}
+
+fn ocr_worker() {
     let dir = exe_dir();
     let mut engine = match make_engine(&dir) {
         Ok(e) => e,
@@ -694,50 +856,99 @@ fn worker() {
             return;
         }
     };
-    let mut tr = Translator::new(&dir, current_config().engine);
+    {
+        let cfg = current_config();
+        let mut tr = Translator::new(&dir, cfg.engine);
+        tr.llm = LlmConfig {
+            url: cfg.llm_url.clone(),
+            model: cfg.llm_model.clone(),
+            api_key: cfg.effective_llm_api_key(),
+        };
+        *SHARED_TR.lock().unwrap() = Some(tr);
+    }
+    thread::spawn(translate_worker);
+
+    // Chỉ hạ ưu tiên luồng sau khi đã nạp xong model để lúc khởi động nhanh nhất.
+    unsafe {
+        let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+    }
+
     let mut capturer = ScreenCapturer::new();
     let mut line_cache = LineRecCache::new();
+    let mut tracker = TileGridTracker::new();
     let (mut prev, mut last_ocr, mut last_at, mut gen) = (0u64, 0u64, Instant::now(), u64::MAX);
-    let (mut last_text, mut last_pos, mut retry_at) =
-        (String::new(), String::new(), None::<Instant>);
+    let (mut last_text, mut last_pos, mut last_para_cnt, mut retry_at) =
+        (String::new(), String::new(), 0usize, None::<Instant>);
     let mut last_rendered: Vec<Item> = Vec::new();
     let mut empty_streak: u8 = 0;
     let mut motion_streak: u32 = 0;
+    let mut first_tick = true;
 
     loop {
         let cfg = current_config();
         let is_full = matches!(cfg.mode, CaptureMode::FullScreen | CaptureMode::ActiveWindow);
         let sleep_dur = if !is_full {
             POLL_REGION
-        } else if motion_streak >= 1 {
+        } else if motion_streak >= 3 {
             POLL_FULL_COMBAT
         } else {
             POLL_FULL_IDLE
         };
-        thread::sleep(sleep_dur);
+        if !first_tick {
+            let guard = WAKE_SIG.0.lock().unwrap();
+            let _ = WAKE_SIG.1.wait_timeout(guard, sleep_dur);
+        }
+        first_tick = false;
 
         if CLEAR_CACHE_REQ.swap(false, Relaxed) {
-            tr.clear_cache();
+            if let Some(tr) = SHARED_TR.lock().unwrap().as_mut() {
+                tr.clear_cache();
+            }
             line_cache.clear();
+            tracker.invalidate();
         }
+        if RETRY_TRANSLATE.swap(false, Relaxed) {
+            retry_at = Some(Instant::now() + RETRY);
+        }
+
         let cfg = current_config();
-        tr.engine = cfg.engine;
+        let gloss_reloaded = {
+            let mut guard = SHARED_TR.lock().unwrap();
+            if let Some(tr) = guard.as_mut() {
+                tr.engine = cfg.engine;
+                tr.llm = LlmConfig {
+                    url: cfg.llm_url.clone(),
+                    model: cfg.llm_model.clone(),
+                    api_key: cfg.effective_llm_api_key(),
+                };
+                if !PAUSED.load(Relaxed) {
+                    tr.reload_glossary()
+                } else {
+                    false
+                }
+            } else {
+                false
+            }
+        };
 
         let g = GEN.load(Relaxed);
-        if g != gen || tr.reload_glossary() {
+        if g != gen || gloss_reloaded {
             if g != gen {
                 line_cache.clear();
+                tracker.invalidate();
                 last_rendered.clear();
             }
-            (gen, last_ocr, retry_at, empty_streak, motion_streak) = (g, 0, None, 0, 0);
+            (gen, last_ocr, retry_at, empty_streak, motion_streak, last_para_cnt) =
+                (g, 0, None, 0, 0, 0);
             last_text.clear();
             last_pos.clear();
         }
         if PAUSED.load(Relaxed) {
+            capturer.release_buffers();
+            tracker.invalidate();
             continue;
         }
 
-        // Tự động ẩn thẻ thông báo ngắn sau vài giây nếu màn hình chưa có chữ dịch mới
         if last_text.is_empty() {
             let expired = STATUS_INFO_AT
                 .lock()
@@ -749,27 +960,39 @@ fn worker() {
             }
         }
 
-        let (target_rect, is_full_mode) = match cfg.mode {
+        let (target_rect, target_hwnd, is_full_mode) = match cfg.mode {
             CaptureMode::FullScreen => {
-                (Some(foreground_monitor_rect(overlay(), select_hwnd())), true)
+                let mr = foreground_monitor_rect(overlay(), select_hwnd());
+                let hw = foreground_capture_hwnd(overlay(), select_hwnd(), mr);
+                (Some(mr), hw, true)
             }
             CaptureMode::ActiveWindow => {
-                (foreground_client_rect(overlay(), select_hwnd()), true)
+                match foreground_window_bounds(overlay(), select_hwnd()) {
+                    Some((hw, wr)) => (Some(wr), Some(hw), true),
+                    None => (None, None, true),
+                }
             }
-            CaptureMode::Region => (cfg.region, false),
+            CaptureMode::Region => (cfg.region, None, false),
         };
         let Some(r) = target_rect else { continue };
-        let Ok(px) = capturer.capture(r) else { continue };
+        let Ok(cap) = capturer.capture_target(cfg.capture_backend, r, target_hwnd) else { continue };
+        CAPTURE_EXCLUDES_OVERLAY.store(cap.excludes_overlay_natively, Relaxed);
 
         let stride = if is_full_mode { 8 } else { 1 };
-        let hsh = hash_frame_strided(px, stride);
-        let stable = hsh == prev;
-        prev = hsh;
-        if stable {
+        let (hsh, stable) = if cap.unchanged {
             motion_streak = 0;
+            (prev, true)
         } else {
-            motion_streak = motion_streak.saturating_add(1);
-        }
+            let h = hash_frame_strided(cap.pixels, stride);
+            let st = h == prev;
+            prev = h;
+            if st {
+                motion_streak = 0;
+            } else {
+                motion_streak = motion_streak.saturating_add(1);
+            }
+            (h, st)
+        };
 
         let force_after = if is_full_mode { FORCE_FULL_COMBAT } else { FORCE_REGION };
         let retry = retry_at.is_some_and(|t| Instant::now() >= t);
@@ -779,13 +1002,15 @@ fn worker() {
         (last_ocr, last_at, retry_at) = (hsh, Instant::now(), None);
 
         let opts = if is_full_mode { OcrOpts::fullscreen() } else { OcrOpts::region() };
-        let paras = match ocr_with_cache(
+        let paras = match ocr_with_tiles(
             &mut engine,
-            px,
-            r.right - r.left,
-            r.bottom - r.top,
+            cap.pixels,
+            cap.w,
+            cap.h,
             opts,
             &mut line_cache,
+            &mut tracker,
+            is_full_mode,
         ) {
             Ok(p) => p,
             Err(e) => {
@@ -798,7 +1023,6 @@ fn worker() {
 
         let paras: Vec<_> = paras.into_iter().filter(|p| p.text.chars().any(is_cjk)).collect();
         if paras.is_empty() && !last_text.is_empty() && !stable {
-            // Chống chớp tắt khi hiệu ứng chiêu thức lướt qua làm mất chữ đúng 1 nhịp.
             empty_streak = empty_streak.saturating_add(1);
             if empty_streak < 2 {
                 continue;
@@ -821,11 +1045,13 @@ fn worker() {
             .collect();
 
         let same = text == last_text && pos == last_pos;
-        let max_len = text.chars().count().max(last_text.chars().count());
+        // Chỉ lọc nhiễu nhẹ khi cùng số lượng cụm chữ; không bao giờ chặn phụ đề mới xuất hiện.
         let noisy = !stable
             && !last_text.is_empty()
             && !text.is_empty()
-            && lev(&text, &last_text) * 10 <= max_len;
+            && paras.len() == last_para_cnt
+            && text.chars().count() >= 4
+            && lev(&text, &last_text) <= 2;
         if same || noisy {
             continue;
         }
@@ -833,6 +1059,7 @@ fn worker() {
         if paras.is_empty() {
             last_text.clear();
             last_pos.clear();
+            last_para_cnt = 0;
             if !last_rendered.is_empty() {
                 last_rendered.clear();
                 set_items(vec![]);
@@ -841,34 +1068,48 @@ fn worker() {
         }
 
         let texts: Vec<String> = paras.iter().map(|p| p.text.clone()).collect();
-        let (vi, ok) = tr.translate_all(&texts);
+        let resolved = {
+            let guard = SHARED_TR.lock().unwrap();
+            let Some(tr) = guard.as_ref() else { continue };
+            tr.resolve_local(&texts)
+        };
         if GEN.load(Relaxed) != gen || PAUSED.load(Relaxed) {
             continue;
         }
-        if ok {
-            (last_text, last_pos) = (text, pos);
-        } else {
-            retry_at = Some(Instant::now() + RETRY);
-        }
 
-        let new_items: Vec<Item> = paras
-            .iter()
-            .zip(vi)
-            .map(|(p, v)| Item {
-                rect: RECT {
-                    left: r.left + p.l as i32,
-                    top: r.top + p.t as i32,
-                    right: r.left + p.r.ceil() as i32,
-                    bottom: r.top + p.b.ceil() as i32,
+        last_text = text;
+        last_pos = pos;
+        last_para_cnt = paras.len();
+
+        let immediate_items = make_translation_items(&paras, resolved.items, r);
+        if resolved.misses.is_empty() {
+            if !same_items_rendered(&last_rendered, &immediate_items) {
+                last_rendered = immediate_items.clone();
+                set_items(immediate_items);
+            }
+        } else {
+            if !immediate_items.is_empty() && !same_items_rendered(&last_rendered, &immediate_items) {
+                last_rendered = immediate_items.clone();
+                set_items(immediate_items);
+            }
+            let api_key = cfg.effective_llm_api_key();
+            let job = TranslateJob {
+                gen,
+                frame_rect: r,
+                paras,
+                plan: resolved.plan,
+                misses: resolved.misses,
+                engine: cfg.engine,
+                llm: LlmConfig {
+                    url: cfg.llm_url,
+                    model: cfg.llm_model,
+                    api_key,
                 },
-                line_h: p.h as i32,
-                text: v,
-                kind: ItemKind::Translation,
-            })
-            .collect();
-        if !same_items_rendered(&last_rendered, &new_items) {
-            last_rendered = new_items.clone();
-            set_items(new_items);
+                matched_glossary: resolved.matched_glossary,
+            };
+            let (lock, cv) = &TRANSLATE_JOB;
+            *lock.lock().unwrap() = Some(job);
+            cv.notify_one();
         }
     }
 }
@@ -876,17 +1117,21 @@ fn worker() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::capture::tonemap_fp16_to_bgra8;
     use crate::glossary::{
         lookup_exact, needs_translation, parse_glossary, postprocess_vi, protect, restore, token,
     };
     use crate::ocr::{
         clean, crop_bgra_to_rgb, ctc_decode_slice, hash_bgra_crop, join_lines, join_paras,
-        scaled_dims, Para,
+        rec_width_bucket, scaled_dims, truncate_prioritizing_subtitles, Para, TileDiff,
     };
-    use crate::render::{compose_cards, compose_texts, fit, make_font, resolve_overlaps, Laid, MIN_PX};
+    use crate::render::{
+        compose_cards, compose_texts, fit, layout_detached_bar, make_font, resolve_overlaps,
+        FontCache, Laid, MIN_PX,
+    };
     use crate::translate::{
         build_http_agent, chunks, google_clients5_post, load_cache, mymemory_translate,
-        sanitize_tsv, split_translate, BATCH_CHARS,
+        normalize_llm_endpoint, parse_llm_translations, sanitize_tsv, split_translate, BATCH_CHARS,
     };
     use std::fs;
 
@@ -1060,14 +1305,14 @@ mod tests {
         let ch2 = hash_bgra_crop(&frame, 10, 10, 1, 2, 4, 5);
         assert_ne!(ch1, ch2);
 
-        // Kiểm thử LineRecCache hit/miss và giới hạn kích thước
+        // Kiểm thử LineRecCache LRU hit/miss và giới hạn kích thước
         let mut lc = LineRecCache::new();
         lc.insert(10, 20, 100, 48, 0x1234, "张楚岚".into(), 0.95);
-        assert_eq!(lc.get(10, 20, 100, 48, 0x1234).map(|x| x.0.as_str()), Some("张楚岚"));
-        for i in 0..260 {
-            lc.insert(i, 0, i + 20, 20, i as u64, "x".into(), 0.9);
+        assert_eq!(lc.get(10, 20, 100, 48, 0x1234).map(|x| x.0), Some("张楚岚".to_string()));
+        for i in 0..600 {
+            lc.insert(i * 16, 0, i * 16 + 20, 20, i as u64, "x".into(), 0.9);
         }
-        assert!(lc.len() <= 256);
+        assert!(lc.len() <= 512 && lc.len() >= 384);
 
         let mon = RECT { left: 0, top: 0, right: 1920, bottom: 1080 };
         assert!(!is_region_valid_in(RECT { left: 2500, top: 100, right: 2900, bottom: 300 }, mon));
@@ -1217,6 +1462,133 @@ mod tests {
         }
     }
 
+    #[test]
+    fn ac_leftmost_longest_and_matched_terms() {
+        let g = parse_glossary(
+            "异人=Dị nhân\n\
+             异人之下=The Hidden One\n\
+             金光=SAI\n\
+             金光咒=Kim Quang Chú\n\
+             张三=Trương Tam\n",
+        );
+        // Phải chọn `异人之下` thay vì `异人`, `金光咒` thay vì `金光`, và tái sử dụng token nếu trùng từ
+        let (p, vals) = g.protect_text("欢迎来到异人之下！张三施展金光咒，张三真强。");
+        assert_eq!(p, "欢迎来到 ZX0X！ ZX1X 施展 ZX2X， ZX1X 真强。");
+        assert_eq!(vals, vec!["The Hidden One", "Trương Tam", "Kim Quang Chú"]);
+        assert_eq!(
+            postprocess_vi(&restore(&p, &vals)),
+            "欢迎来到 The Hidden One! Trương Tam 施展 Kim Quang Chú, Trương Tam 真强."
+        );
+
+        let batch = vec!["异人之下测试".to_string(), "施展金光咒".to_string()];
+        let matched = g.matched_terms_for_batch(&batch);
+        assert_eq!(
+            matched,
+            vec![
+                ("异人之下".to_string(), "The Hidden One".to_string()),
+                ("金光咒".to_string(), "Kim Quang Chú".to_string()),
+            ]
+        );
+    }
+
+    #[test]
+    fn dirty_tile_grid_and_bottom_priority() {
+        let (w, h) = (320i32, 180i32);
+        let mut frame = vec![24u8; (w * h * 4) as usize];
+        let mut tracker = TileGridTracker::new();
+        assert_eq!(tracker.diff_and_update(&frame, w, h), TileDiff::Full);
+
+        // Nhiễu nhẹ ±3 LSB (dither/TAA) -> Clean
+        for p in frame.chunks_exact_mut(4) {
+            p[0] = 27;
+            p[1] = 25;
+        }
+        assert_eq!(tracker.diff_and_update(&frame, w, h), TileDiff::Clean);
+
+        // Đổi 1 ô góc dưới phải (ô subtitle) -> Partial chỉ bao quanh góc dưới phải
+        for y in 150..172 {
+            for x in 140..200 {
+                let i = ((y * w + x) * 4) as usize;
+                frame[i] = 220;
+                frame[i + 1] = 220;
+                frame[i + 2] = 220;
+            }
+        }
+        match tracker.diff_and_update(&frame, w, h) {
+            TileDiff::Partial(r) => {
+                assert!(
+                    r.left >= 100 && r.top >= 100 && r.right <= 240 && r.bottom <= h,
+                    "rect: {:?}",
+                    r
+                );
+            }
+            other => panic!("kỳ vọng Partial, nhận được {:?}", other),
+        }
+
+        // Kiểm tra ưu tiên giữ dòng phụ đề vùng đáy khi cắt `max_lines`
+        let mut lines = vec![
+            Para { l: 10.0, t: 20.0, r: 100.0, b: 40.0, h: 20.0, text: "top".into() },
+            Para { l: 10.0, t: 500.0, r: 200.0, b: 530.0, h: 30.0, text: "mid".into() },
+            Para { l: 10.0, t: 900.0, r: 600.0, b: 940.0, h: 40.0, text: "bottom_sub".into() },
+        ];
+        truncate_prioritizing_subtitles(&mut lines, 1080.0, 2);
+        let texts: Vec<&str> = lines.iter().map(|l| l.text.as_str()).collect();
+        assert_eq!(texts, vec!["mid", "bottom_sub"]);
+    }
+
+    #[test]
+    fn hdr_tonemap_and_rec_bucketing() {
+        assert_eq!(rec_width_bucket(10), 64);
+        assert_eq!(rec_width_bucket(64), 64);
+        assert_eq!(rec_width_bucket(130), 192);
+        assert_eq!(rec_width_bucket(900), 1024);
+
+        // FP16 pixels: [0.0, 1.0, 2.5 (200 nits SDR white), 10.0 (800 nits HDR highlight)]
+        let f16_0: u16 = 0x0000;
+        let f16_2_5: u16 = 0x4100; // 2.5 in IEEE754 f16
+        let f16_10: u16 = 0x4900; // 10.0 in IEEE754 f16
+        let src = [
+            f16_0, f16_0, f16_0, 0x3C00,
+            f16_2_5, f16_2_5, f16_2_5, 0x3C00,
+            f16_10, f16_10, f16_10, 0x3C00,
+        ];
+        let mut dst = vec![0u8; 12];
+        tonemap_fp16_to_bgra8(&src, &mut dst, 200.0);
+        assert_eq!(&dst[0..4], &[0, 0, 0, 255]);
+        assert!(dst[4] >= 250 && dst[5] >= 250 && dst[6] >= 250, "SDR white phải gần 255: {:?}", &dst[4..8]);
+        assert!(dst[8] >= 245 && dst[11] == 255, "HDR highlight không được tràn hay tối: {:?}", &dst[8..12]);
+    }
+
+    #[test]
+    fn llm_json_parsing_and_config_v140() {
+        assert_eq!(
+            normalize_llm_endpoint("https://api.deepseek.com/v1/"),
+            "https://api.deepseek.com/v1/chat/completions"
+        );
+        let raw = "<think>suy nghĩ...</think>\n```json\n{\"t\": [\"Xin chào\", \"Chiêu thứ nhất\"]}\n```";
+        assert_eq!(
+            parse_llm_translations(raw, 2),
+            Some(vec!["Xin chào".to_string(), "Chiêu thứ nhất".to_string()])
+        );
+        assert_eq!(parse_llm_translations("{\"t\":[\"Một\"]}", 2), None);
+
+        let mut cfg = Config::default();
+        cfg.engine = TranslateEngine::LlmApi;
+        cfg.capture_backend = CaptureBackend::Wgc;
+        cfg.overlay_mode = OverlayMode::DetachedBar;
+        cfg.render_backend = RenderBackend::GdiLayered;
+        cfg.ace_safe = true;
+        cfg.llm_url = "https://generativelanguage.googleapis.com/v1beta/openai".into();
+        cfg.llm_model = "gemini-2.5-flash-lite".into();
+        let reparsed = Config::parse(&cfg.serialize());
+        assert_eq!(reparsed.engine, TranslateEngine::LlmApi);
+        assert_eq!(reparsed.capture_backend, CaptureBackend::Wgc);
+        assert_eq!(reparsed.overlay_mode, OverlayMode::DetachedBar);
+        assert_eq!(reparsed.render_backend, RenderBackend::GdiLayered);
+        assert!(reparsed.ace_safe);
+        assert_eq!(reparsed.llm_model, "gemini-2.5-flash-lite");
+    }
+
     /// Kiểm thử gọi mạng thật cả 3 tầng: Google gtx POST (đoạn dài), Google clients5 POST và MyMemory.
     #[test]
     #[ignore]
@@ -1270,34 +1642,78 @@ mod tests {
             configure_low_impact_scheduling();
         }
         let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+        let t_init = Instant::now();
         let mut engine = make_engine(&dir).unwrap();
+        let init_ms = t_init.elapsed().as_millis();
+
         let mut cap = ScreenCapturer::new();
         let r = foreground_monitor_rect(HWND::default(), HWND::default());
-        let (w, h) = (r.right - r.left, r.bottom - r.top);
-
-        // Làm ấm DIBSection 1 lần
-        let _ = cap.capture(r).unwrap();
 
         let t_cap = Instant::now();
-        let px = cap.capture(r).unwrap();
+        let out = cap.capture_target(CaptureBackend::Auto, r, None).unwrap();
         let cap_us = t_cap.elapsed().as_micros();
+        let px_vec = out.pixels.to_vec();
+        let (w, h, is_hdr) = (out.w, out.h, out.is_hdr);
+        let backend = cap.last_backend;
 
         let t_hash = Instant::now();
-        let _ = hash_frame_strided(px, 8);
+        let _ = hash_frame_strided(&px_vec, 8);
         let hash_us = t_hash.elapsed().as_micros();
 
         let mut cache = LineRecCache::new();
+        let mut tracker = TileGridTracker::new();
         let t_cold = Instant::now();
-        let p_cold = ocr_with_cache(&mut engine, px, w, h, OcrOpts::fullscreen(), &mut cache).unwrap();
+        let p_cold = ocr_with_tiles(
+            &mut engine,
+            &px_vec,
+            w,
+            h,
+            OcrOpts::fullscreen(),
+            &mut cache,
+            &mut tracker,
+            true,
+        )
+        .unwrap();
         let cold_ms = t_cold.elapsed().as_millis();
 
         let t_warm = Instant::now();
-        let p_warm = ocr_with_cache(&mut engine, px, w, h, OcrOpts::fullscreen(), &mut cache).unwrap();
+        let p_warm = ocr_with_tiles(
+            &mut engine,
+            &px_vec,
+            w,
+            h,
+            OcrOpts::fullscreen(),
+            &mut cache,
+            &mut tracker,
+            true,
+        )
+        .unwrap();
         let warm_ms = t_warm.elapsed().as_millis();
 
+        let mut px_dirty = px_vec.clone();
+        for y in (h - 90).max(0)..(h - 30).max(0) {
+            for x in (w / 3)..((w * 2) / 3) {
+                let i = ((y as usize * w as usize) + x as usize) * 4;
+                px_dirty[i] ^= 0x40;
+            }
+        }
+        let t_dirty = Instant::now();
+        let _ = ocr_with_tiles(
+            &mut engine,
+            &px_dirty,
+            w,
+            h,
+            OcrOpts::fullscreen(),
+            &mut cache,
+            &mut tracker,
+            true,
+        )
+        .unwrap();
+        let dirty_ms = t_dirty.elapsed().as_millis();
+
         println!(
-            "Screen {}x{}: capture={}us, hash8={}us, cold_ocr={}ms ({} paras, {} cached lines), warm_ocr={}ms ({} paras)",
-            w, h, cap_us, hash_us, cold_ms, p_cold.len(), cache.len(), warm_ms, p_warm.len()
+            "Screen {}x{} ({:?}, hdr={}): init={}ms, capture={}us, hash8={}us, cold_ocr={}ms ({} paras, {} cached), warm_clean={}ms ({} paras), dirty_tile={}ms",
+            w, h, backend, is_hdr, init_ms, cap_us, hash_us, cold_ms, p_cold.len(), cache.len(), warm_ms, p_warm.len(), dirty_ms
         );
         for p in p_warm.iter().take(5) {
             println!("  sample: {}", p.text);
@@ -1396,6 +1812,20 @@ mod tests {
                 Item { rect: RECT { left: 260, top: 585, right: 1020, bottom: 655 }, line_h: 28, text: "Lão Thiên Sư: Đừng giữ sức nữa, cứ thi triển toàn bộ bản lĩnh ở La Thiên Đại Tiếu đi!".into(), kind: ItemKind::Translation },
             ],
         );
+
+        // 6. Chế độ Thanh phụ đề rời an toàn ACE (`DetachedBar`)
+        let mut bar_cfg = Config::default();
+        bar_cfg.overlay_mode = OverlayMode::DetachedBar;
+        save_scene_preview(
+            &out_dir.join("preview_detached_bar.png"),
+            1280,
+            720,
+            &bar_cfg,
+            &[
+                Item { rect: RECT { left: 80, top: 80, right: 200, bottom: 110 }, line_h: 24, text: "Phùng Bảo Bảo".into(), kind: ItemKind::Translation },
+                Item { rect: RECT { left: 260, top: 585, right: 1020, bottom: 655 }, line_h: 28, text: "Trương Sở Lam, khí của cậu lại rối loạn rồi! Mau vào trận đi.".into(), kind: ItemKind::Translation },
+            ],
+        );
     }
 
     fn save_scene_preview(path: &Path, w: i32, h: i32, cfg: &Config, items: &[Item]) {
@@ -1417,8 +1847,14 @@ mod tests {
         unsafe {
             let hdc = GetDC(None);
             let mon = RECT { left: 0, top: 0, right: w, bottom: h };
-            let mut laid: Vec<Laid> = items.iter().map(|it| fit(hdc, it, cfg, mon)).collect();
-            resolve_overlaps(&mut laid, mon);
+            let laid: Vec<Laid> = if cfg.overlay_mode == OverlayMode::DetachedBar {
+                let mut fc = FontCache::default();
+                layout_detached_bar(hdc, items, cfg, mon, &mut fc)
+            } else {
+                let mut l: Vec<Laid> = items.iter().map(|it| fit(hdc, it, cfg, mon)).collect();
+                resolve_overlaps(&mut l, mon);
+                l
+            };
 
             let mut overlay_bgra = vec![0u8; (w * h * 4) as usize];
             compose_cards(&mut overlay_bgra, w, h, 0, 0, &laid, cfg);

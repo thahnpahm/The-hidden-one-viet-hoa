@@ -20,7 +20,9 @@ use windows::Win32::{
     },
 };
 
-use crate::config::{CaptureMode, Config, FontChoice, Theme, TranslateEngine};
+use crate::config::{
+    CaptureBackend, CaptureMode, Config, FontChoice, OverlayMode, Theme, TranslateEngine,
+};
 
 pub const WM_TRAY: u32 = windows::Win32::UI::WindowsAndMessaging::WM_APP + 2;
 
@@ -30,10 +32,19 @@ pub const ID_OPEN_GLOSS: u32 = 1003;
 pub const ID_CLEAR_CACHE: u32 = 1004;
 pub const ID_QUIT: u32 = 1005;
 pub const ID_TOGGLE_FS: u32 = 1006;
+pub const ID_OPEN_CONFIG: u32 = 1007;
 
 pub const ID_MODE_FULLSCREEN: u32 = 1051;
 pub const ID_MODE_ACTIVE_WIN: u32 = 1052;
 pub const ID_MODE_REGION: u32 = 1053;
+
+pub const ID_OVERLAY_INLINE: u32 = 1071;
+pub const ID_OVERLAY_BAR: u32 = 1072;
+
+pub const ID_CAP_AUTO: u32 = 1081;
+pub const ID_CAP_WGC: u32 = 1082;
+pub const ID_CAP_DXGI: u32 = 1083;
+pub const ID_CAP_BITBLT: u32 = 1084;
 
 pub const ID_THEME_INK_GOLD: u32 = 1101;
 pub const ID_THEME_DARK_MIN: u32 = 1102;
@@ -55,6 +66,7 @@ pub const ID_SCALE_LARGE: u32 = 1403;
 pub const ID_ENG_AUTO: u32 = 1501;
 pub const ID_ENG_GOOGLE: u32 = 1502;
 pub const ID_ENG_MYMEMORY: u32 = 1503;
+pub const ID_ENG_LLM: u32 = 1504;
 
 pub struct TrayIcon {
     hwnd: HWND,
@@ -203,6 +215,18 @@ pub unsafe fn show_context_menu(hwnd: HWND, paused: bool, cfg: &Config) {
         add_item(sub_mode, ID_MODE_REGION, "Vùng tự chọn (F8 - nhẹ khi combat)", cfg.mode == CaptureMode::Region);
         add_sub(menu, sub_mode, "Chế độ quét");
     }
+    if let Ok(sub_ov) = CreatePopupMenu() {
+        add_item(sub_ov, ID_OVERLAY_INLINE, "Đè tại chỗ (Mặc định)", cfg.overlay_mode == OverlayMode::Inline);
+        add_item(sub_ov, ID_OVERLAY_BAR, "Thanh phụ đề rời (An toàn ACE)", cfg.overlay_mode == OverlayMode::DetachedBar);
+        add_sub(menu, sub_ov, "Chế độ hiển thị");
+    }
+    if let Ok(sub_cap) = CreatePopupMenu() {
+        add_item(sub_cap, ID_CAP_AUTO, "Tự động (WGC -> DXGI -> GDI)", cfg.capture_backend == CaptureBackend::Auto);
+        add_item(sub_cap, ID_CAP_WGC, "WGC (Khuyên dùng - An toàn ACE)", cfg.capture_backend == CaptureBackend::Wgc);
+        add_item(sub_cap, ID_CAP_DXGI, "DXGI Desktop Duplication", cfg.capture_backend == CaptureBackend::Dxgi);
+        add_item(sub_cap, ID_CAP_BITBLT, "GDI BitBlt (Dự phòng)", cfg.capture_backend == CaptureBackend::BitBlt);
+        add_sub(menu, sub_cap, "Nguồn chụp");
+    }
 
     if let Ok(sub_theme) = CreatePopupMenu() {
         add_item(sub_theme, ID_THEME_INK_GOLD, "Thủy mặc Kim (Mặc định)", cfg.theme == Theme::InkGold);
@@ -233,11 +257,13 @@ pub unsafe fn show_context_menu(hwnd: HWND, paused: bool, cfg: &Config) {
         add_item(sub_eng, ID_ENG_AUTO, "Tự động (Google + Dự phòng)", cfg.engine == TranslateEngine::Auto);
         add_item(sub_eng, ID_ENG_GOOGLE, "Chỉ Google Translate", cfg.engine == TranslateEngine::GoogleOnly);
         add_item(sub_eng, ID_ENG_MYMEMORY, "Chỉ MyMemory (Dự phòng)", cfg.engine == TranslateEngine::MyMemoryOnly);
+        add_item(sub_eng, ID_ENG_LLM, "LLM API (Gemini / DeepSeek / Ollama)", cfg.engine == TranslateEngine::LlmApi);
         add_sub(menu, sub_eng, "Nguồn dịch");
     }
 
     let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
     add_item(menu, ID_OPEN_GLOSS, "Mở bảng thuật ngữ (thuat_ngu.txt)", false);
+    add_item(menu, ID_OPEN_CONFIG, "Mở cấu hình nâng cao (cau_hinh.ini)", false);
     add_item(menu, ID_CLEAR_CACHE, "Xóa cache dịch (cache.tsv)", false);
     let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
     add_item(menu, ID_QUIT, "Thoát (F10)", false);
